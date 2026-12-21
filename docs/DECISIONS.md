@@ -17,7 +17,8 @@ original design document (V1.2), which is not part of this repository.
 ## The two refund rules that go beyond the spec
 
 The spec has one refund rule: the refunds of a plan's steps add up to at most 50000 cents, within one agent session.
-D5 and D8 both go further than that. Whether to keep them is still open.
+D5 and D8 both go further than that. Both are kept: without D5, opening a new session is enough to get around the cap,
+and without D8, one customer can receive all of it. The price is that sessions with refunds run one at a time.
 
 ### D5: the cap counts every session of the last 24 hours
 
@@ -55,7 +56,7 @@ D5 and D8 both go further than that. Whether to keep them is still open.
   - *A number nobody has confirmed.* The spec gives no amount. 30000 was chosen because the limit has to be below
     50000 to have any effect.
 
-### Going back to the spec
+### If this is ever reversed
 
 D8 can be removed without touching D5, by deleting its rule, its running totals and the order lock. Going back to a
 cap per session means counting only the current session's refunds. The advisory lock is then no longer needed, but the
