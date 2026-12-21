@@ -87,7 +87,6 @@ def postgres_rows(url: str) -> dict[str, Timed]:
         step = refund(100) if not bad else refund(100) | {"args": refund(100)["args"] | {"order_id": "missing"}}
         wanted = "blocked" if bad else "executed"
         while True:
-            for _ in range(1 if bad else 10):
             steps = [step] * (1 if bad else 10)
             assert session.submit_plan({"steps": steps})["status"] == "approved"
             for _ in steps:
