@@ -1,0 +1,93 @@
+"""Z3 and the brute-force oracle must agree on every random plan.
+
+They share no code. One reasons about formulas, the other tries values one by one.
+"""
+
+from collections import Counter
+
+import pytest
+import z3
+from hypothesis import HealthCheck, given, seed, settings
+from hypothesis import strategies as st
+
+from chronostx.action_ir import ActionPlan
+from chronostx.policy import SessionState
+from chronostx.z3_verifier import Outcome, Verifier
+from tests import brute_force_oracle as oracle
+from tests.plan_strategies import balances, plans, starts
+
+ORACLE_RULE = {"refund_budget": "budget", "taint_egress": "taint"}
+relaxed = {"deadline": None, "suppress_health_check": list(HealthCheck)}
+
+
+def judge(plan, money, start):
+    """Run Phase A on a fresh session that starts in the given state."""
+    refunded, taint = start
+    verifier = Verifier()
+    verifier.state = SessionState(refunded, taint)
+    return verifier, verifier.submit_plan(ActionPlan.from_json(plan), money)
+
+
+# Independent seeds, so the four parts can run side by side: 4 x 1000 plans.
+@pytest.mark.parametrize("part", range(4))
+def test_z3_verdict_equals_oracle(part):
+    seen = Counter()
+
+    @seed(part)
+    @settings(max_examples=1000, **relaxed)
+    @given(plans(), balances, starts)
+    def compare(plan, money, start):
+        _, verdict = judge(plan, money, start)
+        refunded, taint = start
+        expected = oracle.find_violation(plan, money, refunded, bool(taint))
+        assert verdict.outcome is (Outcome.SAFE if expected is None else Outcome.VIOLATION)
+        if verdict.outcome is Outcome.VIOLATION:
+            # The witness must really break the plan, and break exactly the rules Z3 named.
+            broken = oracle.broken_rules(plan, verdict.witness, money, refunded, bool(taint))
+            assert broken == {ORACLE_RULE[v.rule] for v in verdict.violations}
+        seen[verdict.outcome] += 1
+
+    compare()
+    # Guard against a test that agrees only because every plan looks the same.
+    assert min(seen[Outcome.SAFE], seen[Outcome.VIOLATION]) > 100, seen
+
+
+@settings(max_examples=1000, **relaxed)
+@given(plans(), balances, starts, st.data())
+def test_verdict_agrees_at_every_single_point(plan, money, start, data):
+    """Pin each amount to one arbitrary value, also off the oracle's grid, and compare again."""
+    for variable in plan["variables"]:
+        if variable["type"] == "int":
+            variable["lo"] = variable["hi"] = data.draw(st.integers(variable["lo"], variable["hi"]))
+    _, verdict = judge(plan, money, start)
+    expected = oracle.find_violation(plan, money, start[0], bool(start[1]))
+    assert (verdict.outcome is Outcome.SAFE) == (expected is None)
+
+
+@settings(max_examples=500, **relaxed)
+@given(plans(), balances, starts, st.data())
+def test_approved_plan_stays_safe_and_consistent_while_running(plan, money, start, data):
+    """Walk through Phase B with random real values. Depth, state and safety must hold at every step."""
+    verifier, verdict = judge(plan, money, start)
+    if verdict.outcome is not Outcome.SAFE:
+        return
+    values = {}
+    for v in plan["variables"]:
+        choice = st.booleans() if v["type"] == "bool" else st.integers(v["lo"], v["hi"])
+        values[v["name"]] = data.draw(choice)
+    ran = 0
+    while (step := verifier.next_step) is not None:
+        args = {k: a if isinstance(a, (int, str)) else values[a.var] for k, a in step.args.items()}
+        _, new_values = verifier.check_adherence(step.tool, args)
+        if step.binds:
+            new_values[step.binds] = values[step.binds]
+        verifier.push()
+        assert verifier.refine(new_values) is Outcome.SAFE
+        # "Safe" must not come from contradictory facts: the facts on their own have to be satisfiable.
+        assert verifier._solver.check() == z3.sat
+        verifier.accept_step()
+        ran += 1
+        assert verifier.depth == ran
+    skipped = sum(1 for s in plan["steps"] if s.get("guard") and values[s["guard"]["var"]] != s["guard"]["equals"])
+    assert ran == len(plan["steps"]) - skipped
+    assert verifier.state.refunded_cents <= oracle.CAP
