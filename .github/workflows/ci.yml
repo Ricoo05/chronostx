@@ -1,0 +1,35 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16.16
+        env:
+          POSTGRES_USER: chronostx
+          POSTGRES_PASSWORD: chronostx-local-only
+          POSTGRES_DB: chronostx
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U chronostx" --health-interval 2s --health-timeout 3s --health-retries 15
+    env:
+      CHRONOSTX_DATABASE_URL: postgresql://chronostx:chronostx-local-only@127.0.0.1:5432/chronostx
+      # Makes a missing database an error instead of a skip, so CI can never go green without Postgres tests.
+      CHRONOSTX_REQUIRE_POSTGRES: "1"
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: "3.12"
+      - run: pip install uv==0.14.0
+      - run: uv sync --locked
+      - run: uv run --no-sync pytest -ra --durations=5

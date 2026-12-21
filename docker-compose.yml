@@ -1,0 +1,15 @@
+# The only service ChronosTx needs. The password is a local throwaway, and the port is bound to this machine only.
+services:
+  postgres:
+    image: postgres:16.16
+    environment:
+      POSTGRES_USER: chronostx
+      POSTGRES_PASSWORD: chronostx-local-only
+      POSTGRES_DB: chronostx
+    ports:
+      - "127.0.0.1:5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U chronostx"]
+      interval: 2s
+      timeout: 3s
+      retries: 15

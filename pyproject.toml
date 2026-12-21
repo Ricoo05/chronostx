@@ -1,0 +1,30 @@
+[project]
+name = "chronostx"
+version = "1.2.0"
+description = "Transactional MCP proxy that checks an AI agent's whole plan with Z3 before any PostgreSQL write runs"
+readme = "README.md"
+requires-python = ">=3.12"
+# Exact pins, confirmed on PyPI on 2026-12-21. uv.lock pins everything below them.
+dependencies = [
+    "mcp==2.4.0",
+    "psycopg[binary]==3.3.10",
+    "z3-solver==5.5.0.0",
+]
+
+[dependency-groups]
+dev = ["hypothesis==6.177.1", "pytest==9.2.0"]
+
+[project.scripts]
+chronostx = "chronostx.mcp_server:main"
+
+[build-system]
+requires = ["uv_build==0.14.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-root = ""
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+markers = ["postgres: needs a PostgreSQL 16 server at CHRONOSTX_DATABASE_URL"]
