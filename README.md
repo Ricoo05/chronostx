@@ -160,22 +160,22 @@ never gives up on the random plans. CI runs this check and fails if any bug goes
 **Crashes.** Tests kill real processes before a commit, after a commit, and between delivering a webhook and recording
 it. The outcomes are nothing kept, everything kept, and a second delivery with the same key.
 
-**Latency.** Measured on 2026-12-21 in [this GitHub Actions run](https://github.com/Ricoo05/chronostx/actions/runs/50804722193),
+**Latency.** Measured on 2026-12-21 in [this GitHub Actions run](https://github.com/Ricoo05/chronostx/actions/runs/50805992971),
 on an `ubuntu-24.04` runner with 4 shared CPUs and PostgreSQL 16.16 on the same machine, with 1000 runs per row. The
 table is copied from that run's `benchmark-results` artifact. At the median, a refund step takes
-0.83 ms through the proxy and 0.47 ms as plain SQL. Shared machines are noisy, so other runs give other numbers.
+0.46 ms through the proxy and 0.24 ms as plain SQL. Shared machines are noisy, so other runs give other numbers.
 
 | Operation | P50 ms | P95 ms | P99 ms |
 |---|---|---|---|
-| Phase A: approve a 4-step plan | 2.26 | 2.37 | 2.60 |
-| Phase A: approve a 10-step plan | 3.96 | 4.23 | 5.83 |
-| Phase A: approve a 30-step plan | 8.47 | 8.77 | 10.37 |
-| Phase A: block a 4-step plan, with explanation | 4.81 | 5.23 | 6.59 |
-| Phase A: block a 10-step plan, with explanation | 8.32 | 8.74 | 10.22 |
-| Phase B: solver share of one step | 0.15 | 0.67 | 0.72 |
-| Refund SQL alone, no proxy (baseline) | 0.47 | 0.68 | 0.76 |
-| Phase B: full refund step (savepoint + SQL + solver) | 0.83 | 1.78 | 1.91 |
-| Phase B: step that PostgreSQL refuses and is rolled back | 0.88 | 1.00 | 1.29 |
+| Phase A: approve a 4-step plan | 1.30 | 1.34 | 1.51 |
+| Phase A: approve a 10-step plan | 2.16 | 2.35 | 2.38 |
+| Phase A: approve a 30-step plan | 4.87 | 4.98 | 5.63 |
+| Phase A: block a 4-step plan, with explanation | 2.91 | 3.02 | 3.14 |
+| Phase A: block a 10-step plan, with explanation | 4.76 | 4.93 | 5.70 |
+| Phase B: solver share of one step | 0.07 | 0.41 | 0.43 |
+| Refund SQL alone, no proxy (baseline) | 0.24 | 0.36 | 0.40 |
+| Phase B: full refund step (savepoint + SQL + solver) | 0.46 | 0.91 | 0.96 |
+| Phase B: step that PostgreSQL refuses and is rolled back | 0.54 | 0.59 | 0.64 |
 
 ## Limits
 
