@@ -31,7 +31,7 @@ from chronostx.policy import REFUND_WINDOW_HOURS, SessionState
 
 log = logging.getLogger(__name__)
 
-# outbox_events is copied from section 4.3 of the spec, plus one added column (D2): the time
+# outbox_events is copied from section 4.3 of the spec, plus one added column (D2 in docs/DECISIONS.md): the time
 # of the next attempt has to be stored, or a restarted dispatcher would forget its backoff and retry too early. The other tables are the demo shop the tools work on.
 # The CHECK constraints are a second line of defence behind the verifier, not a replacement for it.
 SCHEMA = """
@@ -62,7 +62,7 @@ CREATE TABLE IF NOT EXISTS outbox_events (
     retry_count     INT NOT NULL DEFAULT 0,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );
--- When each refund was made, so the cap can count the last 24 hours (D5).
+-- When each refund was made, so the cap can count the last 24 hours (D5 in docs/DECISIONS.md).
 ALTER TABLE refunds ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp();
 ALTER TABLE outbox_events ADD COLUMN IF NOT EXISTS next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT now();
 """

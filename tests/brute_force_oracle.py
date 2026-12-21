@@ -2,7 +2,7 @@
 
 It tries every combination of values from a small finite domain and simulates the plan with ordinary Python, one
 step at a time. It was written from the plain-English rules in the original design, before the Z3 verifier existed.
-Rule 3 is not in the spec. It was added later, again here first and in the verifier second (D8).
+Rule 3 is not in that design. It was added later, again here first and in the verifier second (D8 in docs/DECISIONS.md).
 It imports nothing from chronostx and nothing from Z3, and it restates the cap and the table labels itself, so a
 mistake in the real code cannot be copied into this file by an import.
 

@@ -135,8 +135,8 @@ time, for example a cap one cent too high and guards being ignored. The differen
 **Crashes.** Tests kill real processes before a commit, after a commit, and between delivering a webhook and recording
 it. The outcomes are nothing kept, everything kept, and a second delivery with the same key.
 
-**Latency.** Measured on 2026-12-21 in GitHub Actions (Linux, 2 shared CPUs, PostgreSQL 16.16 on the same machine, commit
-`60c81fc`), with 1000 runs per row. At the median, a refund step takes 0.77 ms through the proxy and 0.47 ms as plain
+**Latency.** Measured on 2026-12-21 in GitHub Actions (Linux, 2 shared CPUs, PostgreSQL 16.16 on the same
+machine), with 1000 runs per row. At the median, a refund step takes 0.77 ms through the proxy and 0.47 ms as plain
 SQL. On a Windows laptop with 12 logical CPUs the same two numbers were 0.58 ms and 0.37 ms. Shared machines are noisy, so
 the slowest values vary between runs.
 
@@ -194,3 +194,4 @@ Running it:
 | `chronostx/z3_verifier.py` | Formulas, Phase A, explanations, Phase B |
 | `chronostx/pg_sandbox.py` | Transaction, savepoints, SQL for each tool, outbox dispatcher |
 | `chronostx/mcp_server.py` | Joins solver and database for each step, and exposes the MCP tools |
+| `docs/DECISIONS.md` | Where the code differs from the original design, and why |

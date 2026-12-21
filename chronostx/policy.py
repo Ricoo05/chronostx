@@ -14,7 +14,7 @@ from dataclasses import dataclass, field, replace
 from chronostx.action_ir import TOOLS, ActionPlan, PlanError, Ref, Step, ToolKind
 
 REFUND_CAP_CENTS = 50_000
-# Not in the spec (D8). It has to be below the shared cap to have any effect.
+# Not in the spec (D8 in docs/DECISIONS.md). It has to be below the shared cap to have any effect.
 CUSTOMER_REFUND_CAP_CENTS = 30_000
 # Both caps count refunds from all sessions in this window, so opening a new session does not reset them.
 REFUND_WINDOW_HOURS = 24
