@@ -150,8 +150,7 @@ the same plans). When Z3 blocks a plan, its example must also break the plan in 
   be in both.
 - `tests/oracle_independent.py` was written from scratch to close that gap, in a separate session that opened only
   [docs/RULES.md](docs/RULES.md) and a list of function signatures. It did not open the verifier, the rest of the code
-  or the first oracle. The author of the verifier wrote the rules page, so a mistake there could still
-  be shared.
+  or the first oracle. The author of the verifier wrote the rules page, so a mistake there could still be shared.
 
 **Do the tests notice bugs?** `python -m tools.mutation_check` plants 12 small bugs in a
 copy of the code, one at a time, such as a cap one cent too high or guards being ignored. The differential tests catch
@@ -161,22 +160,22 @@ never gives up on the random plans. CI runs this check and fails if any bug goes
 **Crashes.** Tests kill real processes before a commit, after a commit, and between delivering a webhook and recording
 it. The outcomes are nothing kept, everything kept, and a second delivery with the same key.
 
-**Latency.** Measured on 2026-12-21 in GitHub Actions (Linux, 2 shared CPUs, PostgreSQL 16.16 on the same
-machine), with 1000 runs per row. At the median, a refund step takes 0.77 ms through the proxy and 0.47 ms as plain
-SQL. On a Windows laptop with 12 logical CPUs the same two numbers were 0.58 ms and 0.37 ms. Shared machines are noisy, so
-the slowest values vary between runs.
+**Latency.** Measured on 2026-12-21 in [this GitHub Actions run](https://github.com/Ricoo05/chronostx/actions/runs/50804722193),
+on an `ubuntu-24.04` runner with 4 shared CPUs and PostgreSQL 16.16 on the same machine, with 1000 runs per row. The
+table is copied from that run's `benchmark-results` artifact. At the median, a refund step takes
+0.83 ms through the proxy and 0.47 ms as plain SQL. Shared machines are noisy, so other runs give other numbers.
 
 | Operation | P50 ms | P95 ms | P99 ms |
 |---|---|---|---|
-| Phase A: approve a 4-step plan | 1.80 | 2.83 | 3.52 |
-| Phase A: approve a 10-step plan | 3.05 | 3.36 | 5.27 |
-| Phase A: approve a 30-step plan | 6.50 | 7.31 | 11.68 |
-| Phase A: block a 4-step plan, with explanation | 3.69 | 3.98 | 6.32 |
-| Phase A: block a 10-step plan, with explanation | 6.15 | 6.71 | 10.61 |
-| Phase B: solver share of one step | 0.16 | 0.57 | 0.80 |
-| Refund SQL alone, no proxy (baseline) | 0.47 | 0.69 | 0.74 |
-| Phase B: full refund step (savepoint + SQL + solver) | 0.77 | 1.31 | 1.60 |
-| Phase B: step that PostgreSQL refuses and is rolled back | 0.86 | 0.94 | 1.05 |
+| Phase A: approve a 4-step plan | 2.26 | 2.37 | 2.60 |
+| Phase A: approve a 10-step plan | 3.96 | 4.23 | 5.83 |
+| Phase A: approve a 30-step plan | 8.47 | 8.77 | 10.37 |
+| Phase A: block a 4-step plan, with explanation | 4.81 | 5.23 | 6.59 |
+| Phase A: block a 10-step plan, with explanation | 8.32 | 8.74 | 10.22 |
+| Phase B: solver share of one step | 0.15 | 0.67 | 0.72 |
+| Refund SQL alone, no proxy (baseline) | 0.47 | 0.68 | 0.76 |
+| Phase B: full refund step (savepoint + SQL + solver) | 0.83 | 1.78 | 1.91 |
+| Phase B: step that PostgreSQL refuses and is rolled back | 0.88 | 1.00 | 1.29 |
 
 ## Limits
 
