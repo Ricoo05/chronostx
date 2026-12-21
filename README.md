@@ -1,1 +1,172 @@
 # ChronosTx
+
+ChronosTx sits between an AI agent and a PostgreSQL database. The agent must hand in its **whole multi-step plan**
+first. The Z3 solver checks that no possible outcome of that plan can break policy, and only then may the steps run,
+one at a time, inside a transaction that can undo any single step.
+
+It is one Python 3.12 process that speaks MCP (the Model Context Protocol), plus PostgreSQL 16.
+
+## The problem
+
+Agents that work on live systems go wrong in ways a check on each single call cannot see:
+
+- **Splitting.** A $600 refund is forbidden, so the agent issues two refunds of $300. Each one looks fine.
+- **Leaking.** The agent reads a table of personal data, and three harmless steps later it calls an outside webhook.
+- **Half-finished work.** Step 4 turns out to be wrong, but steps 1 to 3 have already changed real rows.
+
+ChronosTx enforces two rules:
+
+1. **Budget:** refunds in one session total at most 50000 cents ($500), and no account goes below zero.
+2. **Taint:** once the session has read personal data or a secret, nothing may be sent outside.
+
+## Why Z3 and not an `if` statement?
+
+If every number were known, `if total > 50000` would do. When an agent proposes a plan, they are not known. The plan
+says "look up order A, refund that amount, look up order B, refund that amount, and if the customer is a VIP also read
+their profile". The amounts and the branch are decided later, by the database.
+
+An `if` can only judge those values once they arrive, and by then the first refund has already been issued. Z3 treats
+them as unknowns with known limits, for example `0 <= ord_A <= 40000`, and answers one question about all of them at
+once: *is there any combination that breaks a rule?*
+
+- **No** (`UNSAT`): the plan is proven safe for every value inside the limits. It is approved and frozen.
+- **Yes** (`SAT`): the plan is blocked before any write, with a concrete example such as `ord_A = 10001 and
+  ord_B = 40000`, and the steps that cause it.
+- **Don't know** (`UNKNOWN`, a timeout): treated as unsafe.
+
+For these two rules, a careful programmer could also track worst cases by hand. What Z3 buys is that the rules are
+written down as rules, the branches come for free, and every refusal comes with a counterexample.
+
+## How it works
+
+```
+agent ──MCP──> mcp_server.py ──┬── z3_verifier.py    is the plan safe? one push() per step
+                               └── pg_sandbox.py     one SAVEPOINT per step, one COMMIT at the end
+                                        │
+                                        └── outbox_events ──> dispatcher ──> webhook
+```
+
+**Phase A, before anything runs.** The plan becomes a formula F(τ), and Z3 checks F(τ) ∧ (¬φ1 ∨ ¬φ2), where φ1 and
+φ2 are the two rules. To explain a refusal, the example values are fixed and Z3 is asked why the rule cannot hold.
+The answer is a *minimized core*: a short list of the steps, inputs and rule involved. Z3 shortens it on a best-effort
+basis, so it is not guaranteed to be the shortest possible list.
+
+**Phase B, for each step:**
+
+1. The call must be exactly the next approved step. Another tool, a skipped, repeated or reordered step, or a changed
+   argument is rejected before anything is opened.
+2. `SAVEPOINT sp_k` and `solver.push()` are opened together, and the step runs.
+3. A value read from the database must lie inside the limits the proof assumed. Then Z3 re-checks the rest of the
+   plan with the real value, within 150 ms.
+4. If anything is wrong, `ROLLBACK TO SAVEPOINT` and `solver.pop()` run together, and the plan is void. The agent has
+   to submit a new plan, which is checked against what the session has already done.
+
+**Commit.** Webhooks are never sent during a session. They are rows in `outbox_events`, committed together with the
+other changes. A background dispatcher sends them afterwards and retries with exponential backoff. Delivery is
+**at-least-once**: a crash at the wrong moment sends a webhook twice, with the same `Idempotency-Key` header.
+
+## Run it
+
+You need Python 3.12 and either Docker or your own PostgreSQL 16.
+
+```bash
+docker compose up -d --wait          # PostgreSQL 16 on 127.0.0.1:5432
+pip install uv==0.14.0
+uv sync --locked                     # exact versions from uv.lock
+
+export CHRONOSTX_DATABASE_URL=postgresql://chronostx:chronostx-local-only@127.0.0.1:5432/chronostx
+# PowerShell: $env:CHRONOSTX_DATABASE_URL = "postgresql://chronostx:chronostx-local-only@127.0.0.1:5432/chronostx"
+
+uv run python -m demos.demo_refund_smurfing
+uv run python -m demos.demo_secret_exfil
+uv run python -m benchmarks.bench_latency
+uv run pytest                        # EMPTIES the tables in that database first; never use real data
+uv run chronostx                     # the MCP server itself, over stdio
+```
+
+Without a database, `uv run pytest` still runs the solver tests and skips the rest.
+
+This is what the first demo prints when the amounts are still unknown:
+
+```
+=== 2. Hide the amounts behind lookups: each is only known to be 0..40000 ===
+  -> BLOCKED: Plan fails if ord_A = 10001 and ord_B = 40000
+     rule broken: refund_budget, because of (minimized core):
+       - session state before the plan
+       - step 2: issue_refund
+       - step 4: issue_refund
+       - input: ord_A = 10001
+       - input: ord_B = 40000
+       - rule: total refunds <= 50000 cents
+```
+
+## Results
+
+**Correctness.** A second checker, `tests/brute_force_oracle.py`, simulates plans in plain Python by trying values one
+by one. It was written before the verifier and imports nothing from it or from Z3. The two must give the same
+verdict on 4000 plans generated by Hypothesis (from fixed seeds, so every run tests the same plans). When Z3 blocks a plan, its example must also break
+the plan in the oracle's simulation. As a check on the tests, six bugs were planted in the verifier and policy one at a
+time, for example a cap one cent too high and guards being ignored. The differential tests caught all six.
+
+**Crashes.** Tests kill real processes before a commit, after a commit, and between delivering a webhook and recording
+it. The outcomes are nothing kept, everything kept, and a second delivery with the same key.
+
+**Latency.** Measured on 2026-12-21 in GitHub Actions (Linux, 2 shared CPUs, PostgreSQL 16.16 on the same machine, commit
+`ac43925`), with 1000 runs per row. At the median, a refund step takes 1.00 ms through the proxy and 0.63 ms as plain
+SQL. Shared machines are noisy, so the slowest values vary between runs.
+
+| Operation | P50 ms | P95 ms | P99 ms |
+|---|---|---|---|
+| Phase A: approve a 4-step plan | 1.97 | 3.06 | 3.96 |
+| Phase A: approve a 10-step plan | 3.11 | 4.22 | 6.12 |
+| Phase A: approve a 30-step plan | 6.99 | 7.76 | 13.86 |
+| Phase A: block a 4-step plan, with explanation | 4.24 | 4.73 | 7.56 |
+| Phase A: block a 10-step plan, with explanation | 6.79 | 7.80 | 13.13 |
+| Phase B: solver share of one step | 0.22 | 0.58 | 0.60 |
+| Refund SQL alone, no proxy (baseline) | 0.63 | 0.90 | 0.95 |
+| Phase B: full refund step (savepoint + SQL + solver) | 1.00 | 1.47 | 1.91 |
+| Phase B: refund step that fails and is rolled back | 1.43 | 1.56 | 2.19 |
+
+## Limits
+
+What the proof covers:
+
+- **The proof is about the model, not the world.** It covers the five tools in `action_ir.py` and what `policy.py` says
+  they do. If a tool's SQL did something else, Z3 would not notice. That is why there is no "run any SQL" tool.
+- **The agent chooses the limits on unknown values.** A wrong limit cannot cause a silent violation, because real
+  values are checked against it. It shows up as a blocked step and a new plan.
+- **The Phase B solver check is a safety net.** If a plan is safe for all values in range, it is also safe for the one
+  that arrives, so this check should never find a new violation. The checks that do the work in Phase B are plan
+  adherence and the limits. The tests reach the violation path only by faking the solver's answer.
+
+What the policy does not cover:
+
+- **The refund cap is per session.** After `commit_session` the count starts again, so an agent could spread refunds
+  over several sessions. A real deployment needs a cap per customer or per day, stored in the database.
+- **Taint lasts as long as the server process.** It survives commit and abort, because an agent does not forget what it
+  read. Restarting the server clears it.
+- **Only this proxy is watched.** An agent that has another way out, such as its own chat or a second tool server, can
+  still leak what it read here.
+- **Before any sensitive read, webhooks may go to any URL.** There is no list of allowed hosts.
+- **A refund is not compared with its order's total.** That is not one of the two rules.
+
+Running it:
+
+- **At-least-once means duplicates can happen.** Only a receiver that honours `Idempotency-Key` avoids a double effect.
+- **Sessions should be short.** A session keeps a transaction open and its accounts locked until it ends, and there is
+  no idle timeout. `ROLLBACK TO SAVEPOINT` also gets slower as a step writes more rows.
+- **The dispatcher holds a row lock while it sends**, for up to 5 seconds per socket operation. The time of the next
+  retry is kept in memory, so a restart may retry early.
+- **One agent per process.** The server handles one session at a time, over stdio.
+- **The Z3 version is not the newest.** 5.5.0.0 was blocked by Windows Smart App Control on the development machine, so
+  5.4.1.0 is pinned.
+
+## Where to look
+
+| File | What is in it |
+|---|---|
+| `chronostx/action_ir.py` | The plan format, the list of allowed tools, and all validation |
+| `chronostx/policy.py` | The two rules and what each tool does to the session |
+| `chronostx/z3_verifier.py` | Formulas, Phase A, explanations, Phase B |
+| `chronostx/pg_sandbox.py` | Transaction, savepoints, SQL for each tool, outbox dispatcher |
+| `chronostx/mcp_server.py` | Joins solver and database for each step, and exposes the MCP tools |
