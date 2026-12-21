@@ -41,3 +41,36 @@ jobs:
           wait $differential || status=1
           cat differential.log
           exit $status
+
+  # Its own machine, so running tests cannot disturb the timings.
+  demos-and-benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16.16
+        env:
+          POSTGRES_USER: chronostx
+          POSTGRES_PASSWORD: chronostx-local-only
+          POSTGRES_DB: chronostx
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U chronostx" --health-interval 2s --health-timeout 3s --health-retries 15
+    env:
+      CHRONOSTX_DATABASE_URL: postgresql://chronostx:chronostx-local-only@127.0.0.1:5432/chronostx
+      # Makes a missing database an error instead of a skip, so CI can never go green without Postgres tests.
+      CHRONOSTX_REQUIRE_POSTGRES: "1"
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: "3.12"
+      - run: pip install uv==0.14.0
+      - run: uv sync --locked
+      # The solver-only differential test and the rest share nothing, so they run side by side.
+      - name: Demo 1, refund smurfing
+        run: uv run --no-sync python -m demos.demo_refund_smurfing
+      - name: Demo 2, secret exfiltration
+        run: uv run --no-sync python -m demos.demo_secret_exfil
+      - name: Latency benchmark
+        run: uv run --no-sync python -m benchmarks.bench_latency

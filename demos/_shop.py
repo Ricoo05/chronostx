@@ -1,0 +1,66 @@
+"""Shared by both demos: a tiny shop in PostgreSQL, and plain-text output."""
+
+import os
+import sys
+from typing import Any
+
+import psycopg
+
+from chronostx.mcp_server import ChronosSession
+from chronostx.pg_sandbox import Sandbox, create_schema
+
+ACCOUNT = "demo-merchant"
+ROWS = f"""
+INSERT INTO accounts VALUES ('{ACCOUNT}', 200000)
+    ON CONFLICT (account_id) DO UPDATE SET balance_cents = EXCLUDED.balance_cents;
+INSERT INTO orders VALUES ('demo-A', 'demo-ann', 20000), ('demo-B', 'demo-ann', 30000)
+    ON CONFLICT (order_id) DO UPDATE SET total_cents = EXCLUDED.total_cents;
+INSERT INTO customers VALUES ('demo-ann', 'VIP') ON CONFLICT (customer_id) DO UPDATE SET tier = EXCLUDED.tier;
+INSERT INTO customer_pii VALUES ('demo-ann', 'Ann Example', 'ann@example.test') ON CONFLICT DO NOTHING;
+"""
+
+
+class Shop:
+    """The database as an outsider sees it, plus one agent session."""
+
+    def __init__(self):
+        self.url = os.environ.get("CHRONOSTX_DATABASE_URL")
+        if not self.url:
+            sys.exit("Set CHRONOSTX_DATABASE_URL first. `docker compose up -d --wait` starts a database; see README.md.")
+        create_schema(self.url)
+        with psycopg.connect(self.url) as conn:
+            conn.execute(ROWS)
+        self.session = ChronosSession(Sandbox(self.url))
+
+    def look(self) -> dict[str, int]:
+        """Committed state only. A separate connection cannot see what the session has staged."""
+        with psycopg.connect(self.url) as conn:
+            balance = conn.execute("SELECT balance_cents FROM accounts WHERE account_id = %s", (ACCOUNT,)).fetchone()[0]
+            queued = conn.execute("SELECT count(*) FROM outbox_events").fetchone()[0]
+        return {"merchant balance (cents)": balance, "webhooks queued": queued}
+
+
+def refund(order: str, amount: int | dict) -> dict[str, Any]:
+    return {"tool": "issue_refund", "args": {"order_id": order, "account_id": ACCOUNT, "amount_cents": amount}}
+
+
+def title(text: str) -> None:
+    print(f"\n=== {text} ===")
+
+
+def show(reply: dict[str, Any], expected: str) -> dict[str, Any]:
+    """Print a reply. Stop with an error if the demo did not go as described, so CI can run it as a check."""
+    print(f"  -> {reply['status'].upper()}: {reply.get('message') or reply.get('result') or 'ok'}")
+    for violation in reply.get("violations", []):
+        print(f"     rule broken: {violation['rule']}, because of (minimized core):")
+        for line in violation["minimized_core"]:
+            print(f"       - {line}")
+    if reply["status"] != expected:
+        sys.exit(f"DEMO FAILED: expected {expected}, got {reply}")
+    return reply
+
+
+def must_equal(what: str, actual: Any, expected: Any) -> None:
+    print(f"  {what}: {actual}")
+    if actual != expected:
+        sys.exit(f"DEMO FAILED: expected {expected}")
