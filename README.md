@@ -136,21 +136,21 @@ time, for example a cap one cent too high and guards being ignored. The differen
 it. The outcomes are nothing kept, everything kept, and a second delivery with the same key.
 
 **Latency.** Measured on 2026-12-21 in GitHub Actions (Linux, 2 shared CPUs, PostgreSQL 16.16 on the same machine, commit
-`ac43925`), with 1000 runs per row. At the median, a refund step takes 1.00 ms through the proxy and 0.63 ms as plain
-SQL. On a Windows laptop with 12 logical CPUs the same two numbers were 0.65 ms and 0.33 ms. Shared machines are noisy, so
+`60c81fc`), with 1000 runs per row. At the median, a refund step takes 0.77 ms through the proxy and 0.47 ms as plain
+SQL. On a Windows laptop with 12 logical CPUs the same two numbers were 0.58 ms and 0.37 ms. Shared machines are noisy, so
 the slowest values vary between runs.
 
 | Operation | P50 ms | P95 ms | P99 ms |
 |---|---|---|---|
-| Phase A: approve a 4-step plan | 1.97 | 3.06 | 3.96 |
-| Phase A: approve a 10-step plan | 3.11 | 4.22 | 6.12 |
-| Phase A: approve a 30-step plan | 6.99 | 7.76 | 13.86 |
-| Phase A: block a 4-step plan, with explanation | 4.24 | 4.73 | 7.56 |
-| Phase A: block a 10-step plan, with explanation | 6.79 | 7.80 | 13.13 |
-| Phase B: solver share of one step | 0.22 | 0.58 | 0.60 |
-| Refund SQL alone, no proxy (baseline) | 0.63 | 0.90 | 0.95 |
-| Phase B: full refund step (savepoint + SQL + solver) | 1.00 | 1.47 | 1.91 |
-| Phase B: refund step that fails and is rolled back | 1.43 | 1.56 | 2.19 |
+| Phase A: approve a 4-step plan | 1.80 | 2.83 | 3.52 |
+| Phase A: approve a 10-step plan | 3.05 | 3.36 | 5.27 |
+| Phase A: approve a 30-step plan | 6.50 | 7.31 | 11.68 |
+| Phase A: block a 4-step plan, with explanation | 3.69 | 3.98 | 6.32 |
+| Phase A: block a 10-step plan, with explanation | 6.15 | 6.71 | 10.61 |
+| Phase B: solver share of one step | 0.16 | 0.57 | 0.80 |
+| Refund SQL alone, no proxy (baseline) | 0.47 | 0.69 | 0.74 |
+| Phase B: full refund step (savepoint + SQL + solver) | 0.77 | 1.31 | 1.60 |
+| Phase B: step that PostgreSQL refuses and is rolled back | 0.86 | 0.94 | 1.05 |
 
 ## Limits
 
