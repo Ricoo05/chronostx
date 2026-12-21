@@ -1,11 +1,13 @@
 """The oracle is only useful if it is right, so check it against cases worked out by hand."""
 
 import ast
+import sys
 from pathlib import Path
 
 import pytest
 
 from tests import brute_force_oracle as oracle
+from tests import oracle_independent
 
 
 def refund(amount, order="A", **extra):
@@ -22,15 +24,25 @@ RICH = {"m1": 10**9}
 CUSTOMERS = {"A": "ann", "B": "ben", "A2": "ann"}
 
 
-def test_imports_nothing_from_the_project_or_z3():
-    tree = ast.parse(Path(oracle.__file__).read_text(encoding="utf-8"))
-    imported = {
+def imports_of(module):
+    tree = ast.parse(Path(module.__file__).read_text(encoding="utf-8"))
+    return {
         name
         for node in ast.walk(tree)
         if isinstance(node, (ast.Import, ast.ImportFrom))
         for name in ([node.module] if isinstance(node, ast.ImportFrom) else [a.name for a in node.names])
     }
-    assert imported == {"itertools"}
+
+
+def test_imports_nothing_from_the_project_or_z3():
+    assert imports_of(oracle) == {"itertools"}
+
+
+def test_the_independent_oracle_imports_only_the_standard_library():
+    """So nothing from chronostx, nothing from Z3, and nothing from the first oracle."""
+    imported = imports_of(oracle_independent)
+    assert imported == {"collections.abc", "itertools"}
+    assert {name.split(".")[0] for name in imported} <= sys.stdlib_module_names
 
 
 def broken(steps, money=RICH):
