@@ -4,6 +4,8 @@ ChronosTx sits between an AI agent and a PostgreSQL database. The agent must han
 first. The Z3 solver checks that no possible outcome of that plan can break policy, and only then may the steps run,
 one at a time, inside a transaction that can undo any single step.
 
+![Both demos, one minute](docs/demo.gif)
+
 It is one Python 3.12 process that speaks MCP (the Model Context Protocol), plus PostgreSQL 16.
 
 ## The problem
@@ -74,17 +76,23 @@ docker compose up -d --wait          # PostgreSQL 16 on 127.0.0.1:5432
 pip install uv==0.14.0
 uv sync --locked                     # exact versions from uv.lock
 
-export CHRONOSTX_DATABASE_URL=postgresql://chronostx:chronostx-local-only@127.0.0.1:5432/chronostx
-# PowerShell: $env:CHRONOSTX_DATABASE_URL = "postgresql://chronostx:chronostx-local-only@127.0.0.1:5432/chronostx"
+cp .env.example .env                 # the database address; already right for the Docker setup above
 
-uv run python -m demos.demo_refund_smurfing
-uv run python -m demos.demo_secret_exfil
-uv run python -m benchmarks.bench_latency
-uv run pytest                        # EMPTIES the tables in that database first; never use real data
-uv run chronostx                     # the MCP server itself, over stdio
+uv run --env-file .env python -m demos.demo_refund_smurfing
+uv run --env-file .env python -m demos.demo_secret_exfil
+uv run --env-file .env python -m benchmarks.bench_latency
+uv run --env-file .env chronostx     # the MCP server itself, over stdio
 ```
 
-Without a database, `uv run pytest` still runs the solver tests and skips the rest.
+The tests **empty the tables** in the database they are given, so give them one of their own:
+
+```bash
+docker compose exec postgres createdb -U chronostx chronostx_test
+CHRONOSTX_DATABASE_URL=postgresql://chronostx:chronostx-local-only@127.0.0.1:5432/chronostx_test uv run pytest
+```
+
+Without a database, `uv run pytest` still runs the solver tests and skips the rest. New to Z3? Start with
+`docs/learn/z3_in_30_lines.py`, which shows the core idea without the rest of the project.
 
 This is what the first demo prints when the amounts are still unknown:
 
@@ -113,7 +121,8 @@ it. The outcomes are nothing kept, everything kept, and a second delivery with t
 
 **Latency.** Measured on 2026-12-21 in GitHub Actions (Linux, 2 shared CPUs, PostgreSQL 16.16 on the same machine, commit
 `ac43925`), with 1000 runs per row. At the median, a refund step takes 1.00 ms through the proxy and 0.63 ms as plain
-SQL. Shared machines are noisy, so the slowest values vary between runs.
+SQL. On a Windows laptop with 12 logical CPUs the same two numbers were 0.65 ms and 0.33 ms. Shared machines are noisy, so
+the slowest values vary between runs.
 
 | Operation | P50 ms | P95 ms | P99 ms |
 |---|---|---|---|
@@ -155,8 +164,7 @@ Running it:
 - **At-least-once means duplicates can happen.** Only a receiver that honours `Idempotency-Key` avoids a double effect.
 - **Sessions should be short.** A session keeps a transaction open and its accounts locked until it ends, and there is
   no idle timeout. `ROLLBACK TO SAVEPOINT` also gets slower as a step writes more rows.
-- **The dispatcher holds a row lock while it sends**, for up to 5 seconds per socket operation. The time of the next
-  retry is kept in memory, so a restart may retry early.
+- **The dispatcher holds a row lock while it sends**, for up to 5 seconds per socket operation.
 - **One agent per process.** The server handles one session at a time, over stdio.
 - **The Z3 version is not the newest.** 5.5.0.0 was blocked by Windows Smart App Control on the development machine, so
   5.4.1.0 is pinned.

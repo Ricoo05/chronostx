@@ -15,7 +15,6 @@ import http.client
 import json
 import logging
 import threading
-import time
 import urllib.error
 import urllib.request
 import uuid
@@ -31,7 +30,8 @@ from chronostx.action_ir import PlanError
 
 log = logging.getLogger(__name__)
 
-# outbox_events is copied from section 4.3 of the spec. The other tables are the demo shop the tools work on.
+# outbox_events is copied from section 4.3 of the spec, plus one added column (D2): the time
+# of the next attempt has to be stored, or a restarted dispatcher would forget its backoff and retry too early. The other tables are the demo shop the tools work on.
 # The CHECK constraints are a second line of defence behind the verifier, not a replacement for it.
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS orders (
@@ -61,6 +61,7 @@ CREATE TABLE IF NOT EXISTS outbox_events (
     retry_count     INT NOT NULL DEFAULT 0,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+ALTER TABLE outbox_events ADD COLUMN IF NOT EXISTS next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT now();
 """
 
 # Key column of each table read_record may touch. A table that is not here cannot be read.
@@ -262,39 +263,38 @@ class OutboxDispatcher:
         self._max_attempts = max_attempts
         self._base_delay_s = base_delay_s
         self._max_delay_s = max_delay_s
-        # Next allowed attempt per event. Kept in memory because the spec's table has no column for it. A restart
-        # forgets these times, which only means one early retry; retry_count itself is stored in the table.
-        self._not_before: dict[int, float] = {}
 
     def dispatch_one(self, conn: psycopg.Connection) -> bool:
         """Try the oldest event that is due. Returns False if there was none."""
-        now = time.monotonic()
-        waiting = [event for event, due in self._not_before.items() if due > now]
         # One event per transaction. The row lock is held while sending, so no other dispatcher picks it up, and if
         # this process dies PostgreSQL releases the lock with the row still PENDING.
         with conn.transaction():
             row = conn.execute(
                 """
                 SELECT event_id, idempotency_key, payload, retry_count FROM outbox_events
-                WHERE status = 'PENDING' AND event_id <> ALL(%s)
+                WHERE status = 'PENDING' AND next_attempt_at <= now()
                 ORDER BY event_id LIMIT 1
                 FOR UPDATE SKIP LOCKED
-                """,
-                (waiting,),
+                """
             ).fetchone()
             if row is None:
                 return False
             event_id, key, payload, retries = row
             status, retries = self._attempt(event_id, key, payload, retries)
+            wait_s = self.delay_after(retries) if status == "PENDING" else 0.0
+            # clock_timestamp() is the real time. now() would be the start of this transaction, before the slow send.
             conn.execute(
-                "UPDATE outbox_events SET status = %s, retry_count = %s WHERE event_id = %s",
-                (status, retries, event_id),
+                """
+                UPDATE outbox_events SET status = %s, retry_count = %s,
+                    next_attempt_at = clock_timestamp() + make_interval(secs => %s)
+                WHERE event_id = %s
+                """,
+                (status, retries, wait_s, event_id),
             )
         return True
 
     def _attempt(self, event_id: int, key: str, payload: dict[str, Any], retries: int) -> tuple[str, int]:
         """Send once and return the row's new status and retry count."""
-        self._not_before.pop(event_id, None)
         try:
             self._send(payload["url"], key, payload["body"])
             return "SENT", retries
@@ -306,7 +306,6 @@ class OutboxDispatcher:
             if retries >= self._max_attempts:
                 log.warning("outbox event %s gave up after %s attempts: %s", event_id, retries, error)
                 return "FAILED", retries
-            self._not_before[event_id] = time.monotonic() + self.delay_after(retries)
             return "PENDING", retries
 
     def delay_after(self, retries: int) -> float:

@@ -280,6 +280,8 @@ def test_backoff_doubles_and_does_not_hold_up_other_events(database_url):
     with psycopg.connect(database_url, autocommit=True) as conn:
         assert dispatcher.dispatch_one(conn) and dispatcher.dispatch_one(conn)
         assert not dispatcher.dispatch_one(conn)  # "bad" is waiting for its next turn
+        restarted = OutboxDispatcher(database_url, send=send)
+        assert not restarted.dispatch_one(conn)  # the wait is stored, so a restart does not cut it short
     assert sent == ["good"] and outbox(database_url) == [("PENDING", 1), ("SENT", 0)]
 
 
