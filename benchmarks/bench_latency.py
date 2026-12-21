@@ -1,5 +1,7 @@
 """How long do the checks take? Prints P50, P95 and P99 in milliseconds. Run: python -m benchmarks.bench_latency
 
+The table is also written to benchmarks/results.md, which CI uploads as an artifact of the run.
+
 Everything runs in one process against one PostgreSQL server. Without CHRONOSTX_DATABASE_URL only the solver-only
 rows are measured. Numbers depend on the machine, so compare rows with each other rather than with other people's.
 """
@@ -9,6 +11,7 @@ import platform
 import statistics
 import time
 from collections.abc import Callable, Generator
+from pathlib import Path
 
 import z3
 
@@ -17,6 +20,7 @@ from chronostx.policy import SessionState
 from chronostx.z3_verifier import Outcome, Verifier
 
 RUNS = 1000
+RESULTS = Path(__file__).with_name("results.md")
 CUSTOMERS = {f"bench-{i}": f"customer-{i}" for i in range(5)}
 FACTS = SessionState(
     balances={"bench": 10**9}, customer_of=CUSTOMERS, refunded_to=dict.fromkeys(CUSTOMERS.values(), 0)
@@ -123,31 +127,47 @@ def postgres_rows(url: str) -> dict[str, Timed]:
     }
 
 
-def report(name: str, samples: Timed) -> None:
+def measure(name: str, samples: Timed) -> str:
+    """Return one table row."""
     for _ in range(20):  # warm-up: the first calls load Z3 internals and fill PostgreSQL's caches
         next(samples)
     times = [next(samples) for _ in range(RUNS)]
     samples.close()  # runs the generator's `finally`, so its transaction cannot keep rows locked for the next row
     cuts = statistics.quantiles(times, n=100, method="inclusive")
-    print(f"| {name} | {cuts[49]:.2f} | {cuts[94]:.2f} | {cuts[98]:.2f} |", flush=True)
+    return f"| {name} | {cuts[49]:.2f} | {cuts[94]:.2f} | {cuts[98]:.2f} |"
+
+
+def solver_rows() -> dict[str, Timed]:
+    return {
+        "Phase A: approve a 4-step plan": phase_a(4, 50_000, Outcome.SAFE),
+        "Phase A: approve a 10-step plan": phase_a(10, 50_000, Outcome.SAFE),
+        "Phase A: approve a 30-step plan": phase_a(30, 50_000, Outcome.SAFE),
+        "Phase A: block a 4-step plan, with explanation": phase_a(4, 60_000, Outcome.VIOLATION),
+        "Phase A: block a 10-step plan, with explanation": phase_a(10, 60_000, Outcome.VIOLATION),
+        "Phase B: solver share of one step": phase_b_solver_only(),
+    }
 
 
 def main() -> None:
-    print(f"{RUNS} runs per row, {platform.system()} {platform.machine()}, {os.cpu_count()} CPUs, ", end="")
-    print(f"Python {platform.python_version()}, Z3 {z3.get_version_string()}\n")
-    print("| Operation | P50 ms | P95 ms | P99 ms |\n|---|---|---|---|")
-    report("Phase A: approve a 4-step plan", phase_a(4, 50_000, Outcome.SAFE))
-    report("Phase A: approve a 10-step plan", phase_a(10, 50_000, Outcome.SAFE))
-    report("Phase A: approve a 30-step plan", phase_a(30, 50_000, Outcome.SAFE))
-    report("Phase A: block a 4-step plan, with explanation", phase_a(4, 60_000, Outcome.VIOLATION))
-    report("Phase A: block a 10-step plan, with explanation", phase_a(10, 60_000, Outcome.VIOLATION))
-    report("Phase B: solver share of one step", phase_b_solver_only())
-    url = os.environ.get("CHRONOSTX_DATABASE_URL")
-    if not url:
-        print("\nPostgreSQL rows skipped: CHRONOSTX_DATABASE_URL is not set.")
-        return
-    for name, samples in postgres_rows(url).items():
-        report(name, samples)
+    with RESULTS.open("w", encoding="utf-8", newline="\n") as file:
+
+        def write(line: str = "") -> None:
+            print(line, flush=True)
+            file.write(line + "\n")
+
+        machine = f"{platform.system()} {platform.machine()}, {os.cpu_count()} CPUs"
+        write(f"{RUNS} runs per row, {machine}, Python {platform.python_version()}, Z3 {z3.get_version_string()}")
+        write()
+        write("| Operation | P50 ms | P95 ms | P99 ms |")
+        write("|---|---|---|---|")
+        for name, samples in solver_rows().items():
+            write(measure(name, samples))
+        url = os.environ.get("CHRONOSTX_DATABASE_URL")
+        if not url:
+            write("\nPostgreSQL rows skipped: CHRONOSTX_DATABASE_URL is not set.")
+            return
+        for name, samples in postgres_rows(url).items():
+            write(measure(name, samples))
 
 
 if __name__ == "__main__":

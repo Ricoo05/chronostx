@@ -74,3 +74,22 @@ jobs:
         run: uv run --no-sync python -m demos.demo_secret_exfil
       - name: Latency benchmark
         run: uv run --no-sync python -m benchmarks.bench_latency
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: benchmark-results
+          path: benchmarks/results.md
+          if-no-files-found: error
+
+  # Plants known bugs in a copy of the code and fails if the tests miss one.
+  mutation-check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: "3.12"
+      - run: pip install uv==0.14.0
+      - run: uv sync --locked
+      - name: Mutation check
+        run: uv run --no-sync python -m tools.mutation_check
