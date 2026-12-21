@@ -2,20 +2,30 @@
 
 Phase A asks Z3 one question: "is there any allowed input for which this plan breaks a rule?"
     F(tau) AND (NOT phi1 OR NOT phi2)
-F(tau) describes everything the plan can do; phi1 is the budget rule and phi2 the taint rule. UNSAT means no such
+F(tau) describes everything the plan can do; phi1 is the budget rule and phi2 the taint rule. The limit per customer
+is a third rule of the same kind as phi1. UNSAT means no such
 input exists, so the plan is safe for all of them. SAT comes with a concrete example of how it goes wrong.
 
 Phase B opens one solver scope per step. The caller pairs each push() here with one SAVEPOINT in PostgreSQL.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any
 
 import z3
 
 from chronostx.action_ir import ActionPlan, IntVar, Ref, Step
-from chronostx.policy import BLOCKS_EGRESS, REFUND_CAP_CENTS, SessionState, accounts_used, advance, effect_of
+from chronostx.policy import (
+    BLOCKS_EGRESS,
+    CUSTOMER_REFUND_CAP_CENTS,
+    REFUND_CAP_CENTS,
+    SessionState,
+    accounts_used,
+    advance,
+    effect_of,
+    orders_refunded,
+)
 
 PHASE_A_TIMEOUT_MS = 2_000  # one check of the whole plan, before anything is locked for long
 PHASE_B_TIMEOUT_MS = 150  # the per-step budget fixed by the spec
@@ -63,6 +73,9 @@ def encode(plan: ActionPlan, start: SessionState, prefix: str) -> Encoding:
     balances = {a: z3.Int(f"{prefix}balance[{a}]@0") for a in accounts_used(plan)}
     known = [refunded == start.refunded_cents, taint == start.taint]
     known += [balances[a] == start.balances[a] for a in balances]
+    customers = sorted({start.customer_of[order] for order in orders_refunded(plan)})
+    refunded_to = {c: z3.Int(f"{prefix}refunded_to[{c}]@0") for c in customers}
+    known += [refunded_to[c] == start.refunded_to[c] for c in customers]
     trace: Labelled = [("starting point: earlier refunds, balances and taint", z3.And(known))]
     trace += [
         (f"bounds: {v.lo} <= {v.name} <= {v.hi}", z3.And(v.lo <= inputs[v.name], inputs[v.name] <= v.hi))
@@ -84,6 +97,9 @@ def encode(plan: ActionPlan, start: SessionState, prefix: str) -> Encoding:
             change.append(refunded == before + paid)
             before, balances[effect.account] = balances[effect.account], z3.Int(f"{prefix}balance[{effect.account}]@{i}")
             change.append(balances[effect.account] == before - paid)
+            customer = start.customer_of[effect.order]
+            before, refunded_to[customer] = refunded_to[customer], z3.Int(f"{prefix}refunded_to[{customer}]@{i}")
+            change.append(refunded_to[customer] == before + paid)
         if effect.taint:
             before, taint = taint, z3.BitVec(f"{prefix}taint@{i}", 2)
             change.append(taint == before | z3.If(runs, z3.BitVecVal(effect.taint, 2), z3.BitVecVal(0, 2)))
@@ -94,7 +110,12 @@ def encode(plan: ActionPlan, start: SessionState, prefix: str) -> Encoding:
     # Refunds are never negative, so totals only rise and balances only fall. The final state is the worst one.
     budget_rule: Labelled = [(f"rule: total refunds <= {REFUND_CAP_CENTS} cents", refunded <= REFUND_CAP_CENTS)]
     budget_rule += [(f"rule: balance of {a} >= 0", balances[a] >= 0) for a in balances]
-    return Encoding(inputs, trace, {"refund_budget": budget_rule, "taint_egress": egress_rule})
+    customer_rule: Labelled = [
+        (f"rule: refunds to customer {c} <= {CUSTOMER_REFUND_CAP_CENTS} cents", refunded_to[c] <= CUSTOMER_REFUND_CAP_CENTS)
+        for c in customers
+    ]
+    rules = {"refund_budget": budget_rule, "customer_refund_limit": customer_rule, "taint_egress": egress_rule}
+    return Encoding(inputs, trace, rules)
 
 
 def _to_python(value: z3.ExprRef) -> int | bool:
@@ -122,10 +143,12 @@ def explain(encoding: Encoding, model: z3.ModelRef) -> tuple[dict[str, int | boo
         solver.set("unsat_core", True)
         solver.set(":core.minimize", True)
         tracked = encoding.trace + pinned + clauses
-        for label, formula in tracked:
-            solver.assert_and_track(formula, label)
+        # Track by number, not by label: labels contain customer and account names, which Z3 might print differently.
+        for number, (_, formula) in enumerate(tracked):
+            solver.assert_and_track(formula, f"t{number}")
         blamed = {str(c) for c in solver.unsat_core()} if solver.check() == z3.unsat else set()
-        core = [label for label, _ in tracked if label in blamed]  # Z3 returns them unordered; restore plan order
+        # Z3 returns the core unordered, so put it back into plan order.
+        core = [label for number, (label, _) in enumerate(tracked) if f"t{number}" in blamed]
         violations.append(Violation(rule, core or ["(no core: solver timeout)"]))
     return witness, violations
 
@@ -161,14 +184,15 @@ class Verifier:
 
     # --- Phase A ---
 
-    def submit_plan(self, plan: ActionPlan, balances: dict[str, int], refunded_cents: int = 0) -> PlanVerdict:
+    def submit_plan(self, plan: ActionPlan, facts: SessionState) -> PlanVerdict:
         """Check a whole plan. Any earlier plan is void from here on, even if this one is refused.
 
-        `balances` and `refunded_cents` are the current values in PostgreSQL. The caller must have locked them.
+        `facts` holds the current values in PostgreSQL, which the caller must have locked. Its taint is ignored,
+        because only the verifier knows what this agent has read.
         """
         self._void_plan()
         self._plans_seen += 1
-        start = SessionState(refunded_cents, self.state.taint, balances)
+        start = replace(facts, taint=self.state.taint)
         encoding = encode(plan, start, prefix=f"plan{self._plans_seen}.")
         breaks_a_rule = z3.Bool(f"plan{self._plans_seen}.breaks_a_rule")
         holds = [clause for clauses in encoding.rules.values() for _, clause in clauses]

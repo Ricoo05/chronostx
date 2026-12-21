@@ -34,6 +34,10 @@ def refund(amount, order="A", account="m1"):
     return "issue_refund", {"order_id": order, "account_id": account, "amount_cents": amount}
 
 
+REFUSED_REFUND = refund(666)  # see test_fault in conftest.py
+WHOLE_CAP = (refund(25_000, "A"), refund(25_000, "B"))  # two customers, each below their own limit
+
+
 def webhook(url="http://127.0.0.1:9/hook", message="hi"):
     return "send_webhook", {"url": url, "message": message}
 
@@ -82,14 +86,14 @@ def test_commit_makes_state_and_outbox_visible_together(session, database_url):
 
 def test_blocked_first_step_leaves_postgres_unchanged(session, database_url):
     before = snapshot(database_url)
-    [reply] = run(session, refund(100, order="no-such-order"))  # breaks a foreign key after the balance was changed
+    [reply] = run(session, REFUSED_REFUND)  # fails after the balance was changed
     assert (reply["reason"], session.sandbox.depth, session.verifier.depth) == ("database_error", 0, 0)
     assert session.abort_session()["status"] == "aborted"
     assert snapshot(database_url) == before
 
 
 def test_only_the_bad_step_is_undone_and_a_new_plan_can_finish(session, database_url):
-    calls = [refund(1_000), webhook(message="kept"), refund(2_000, order="no-such-order")]
+    calls = [refund(1_000), webhook(message="kept"), REFUSED_REFUND]
     assert [r["status"] for r in run(session, *calls)] == ["executed", "executed", "blocked"]
     assert session.execute_step(*calls[2])["reason"] == "off_plan"
     assert run(session, refund(3_000))[0]["status"] == "executed"
@@ -124,7 +128,7 @@ def test_queued_webhook_disappears_with_its_step(session, database_url, monkeypa
 
 def test_postgres_and_solver_agree_on_open_savepoints(session):
     """Ask PostgreSQL itself: after an undo sp_2 must still exist and sp_3 must be gone."""
-    run(session, refund(1), refund(2), refund(3, order="no-such-order"))
+    run(session, refund(1), refund(2), REFUSED_REFUND)
     assert session.verifier.depth == session.sandbox.depth == 2
     conn = session.sandbox._conn
     conn.execute("ROLLBACK TO SAVEPOINT sp_2")
@@ -160,16 +164,38 @@ def test_refunds_of_earlier_sessions_count(session, second_session):
     run(session, refund(30_000))
     session.commit_session()
     for later in (session, second_session):  # the same agent after a commit, and a different process
-        assert later.submit_plan({"steps": [as_step(refund(20_001))]})["violations"][0]["rule"] == "refund_budget"
-    assert run(second_session, refund(20_000))[0]["status"] == "executed"
+        assert later.submit_plan({"steps": [as_step(refund(20_001, "B"))]})["violations"][0]["rule"] == "refund_budget"
+    assert run(second_session, refund(20_000, "B"))[0]["status"] == "executed"
     second_session.commit_session()
     assert session.submit_plan({"steps": [as_step(refund(1))]})["status"] == "blocked"
 
 
+def test_customer_limit_holds_across_orders_and_sessions(session, second_session):
+    run(session, refund(20_000, "A"))
+    session.commit_session()
+    [violation] = second_session.submit_plan({"steps": [as_step(refund(10_001, "A2"))]})["violations"]
+    assert violation["rule"] == "customer_refund_limit"
+    replies = run(second_session, refund(10_000, "A2"), refund(20_000, "B"))
+    assert [r["status"] for r in replies] == ["executed", "executed"]
+
+
+def test_an_order_cannot_change_customer_while_a_plan_depends_on_it(session, database_url):
+    session.submit_plan({"steps": [as_step(refund(1, "A"))]})
+    with psycopg.connect(database_url) as conn, pytest.raises(psycopg.errors.LockNotAvailable):
+        conn.execute("SELECT 1 FROM orders WHERE order_id = 'A' FOR UPDATE NOWAIT")
+
+
+@pytest.mark.parametrize("bad", [refund(1, order="ghost"), refund(1, account="ghost")])
+def test_unknown_order_or_account_is_refused_before_anything_runs(session, bad):
+    reply = session.submit_plan({"steps": [as_step(bad)]})
+    assert (reply["status"], reply["message"][:7]) == ("rejected", "unknown")
+    assert session.sandbox.depth == 0
+
+
 def test_aborted_refunds_do_not_count(session, second_session):
-    run(session, refund(50_000))
+    run(session, *WHOLE_CAP)
     session.abort_session()
-    assert run(second_session, refund(50_000))[0]["status"] == "executed"
+    assert run(second_session, *WHOLE_CAP)[1]["status"] == "executed"
 
 
 @pytest.mark.parametrize("age, allowed", [("23 hours 59 minutes", False), ("24 hours 1 minute", True)])
@@ -185,9 +211,9 @@ def test_refunds_leave_the_count_after_24_hours(session, database_url, age, allo
 
 def test_two_sessions_at_once_cannot_both_spend_the_cap(session, second_session, database_url):
     """The second session has to wait for the first, and then sees what the first one spent."""
-    run(session, refund(50_000))  # not committed yet, so nobody else can see it
+    run(session, *WHOLE_CAP)  # not committed yet, so nobody else can see it
     replies = []
-    plan = {"steps": [as_step(refund(50_000))]}
+    plan = {"steps": [as_step(c) for c in WHOLE_CAP]}
     waiting = threading.Thread(target=lambda: replies.append(second_session.submit_plan(plan)))
     waiting.start()
     waiting.join(timeout=0.5)
@@ -215,7 +241,7 @@ def test_an_idle_session_is_ended_and_frees_the_lock(session, second_session, da
     session.submit_plan({"steps": [as_step(refund(1)), as_step(refund(2))]})
     session.execute_step(*refund(1))
     time.sleep(0.6)
-    assert run(second_session, refund(50_000))[0]["status"] == "executed"
+    assert run(second_session, refund(30_000))[0]["status"] == "executed"
     assert session.execute_step(*refund(2))["status"] == "session_lost"
     assert snapshot(database_url) == before
 

@@ -4,9 +4,11 @@ import pytest
 import z3
 
 from chronostx.action_ir import ActionPlan
+from chronostx.policy import SessionState
 from chronostx.z3_verifier import Outcome, Verifier
 
 MONEY = {"m1": 10**9}
+CUSTOMERS = {"A": "ann", "B": "ben", "C": "cem", "D": "dora", "A2": "ann"}
 
 
 def refund(amount, order="A", **extra):
@@ -22,9 +24,11 @@ def amount(name, hi, lo=0):
     return {"name": name, "type": "int", "lo": lo, "hi": hi}
 
 
-def submit(steps, variables=(), money=MONEY, verifier=None):
+def submit(steps, variables=(), money=MONEY, verifier=None, refunded_to=None):
     plan = ActionPlan.from_json({"variables": list(variables), "steps": steps})
-    return (verifier or Verifier()).submit_plan(plan, dict(money))
+    refunded_to = dict.fromkeys(CUSTOMERS.values(), 0) | (refunded_to or {})
+    facts = SessionState(balances=money, customer_of=CUSTOMERS, refunded_to=refunded_to)
+    return (verifier or Verifier()).submit_plan(plan, facts)
 
 
 def two_lookups(hi_a, hi_b):
@@ -61,11 +65,34 @@ def test_core_blames_the_balance_when_the_balance_is_the_problem():
     assert "rule: total refunds <= 50000 cents" not in violation.minimized_core
 
 
+@pytest.mark.parametrize("amount, safe", [(10_000, True), (10_001, False)])
+def test_customer_limit_covers_all_orders_of_one_customer(amount, safe):
+    verdict = submit([refund(20_000, "A"), refund(5_000, "B"), refund(amount, "A2")])
+    assert (verdict.outcome is Outcome.SAFE) == safe
+    if not safe:
+        [violation] = verdict.violations
+        assert violation.rule == "customer_refund_limit"
+        assert "rule: refunds to customer ann <= 30000 cents" in violation.minimized_core
+        # Ben's refund has nothing to do with it, so the explanation leaves it out.
+        assert "step 2: issue_refund" not in violation.minimized_core
+
+
+def test_customer_limit_counts_refunds_from_before_the_plan():
+    assert submit([refund(1)], refunded_to={"ann": 30_000}).violations[0].rule == "customer_refund_limit"
+    assert submit([refund(1)], refunded_to={"ben": 30_000}).outcome is Outcome.SAFE
+
+
+def test_unusual_customer_names_do_not_break_the_explanation():
+    facts = SessionState(balances=MONEY, customer_of={"A": "Zoë | 李"}, refunded_to={"Zoë | 李": 0})
+    verdict = Verifier().submit_plan(ActionPlan.from_json({"steps": [refund(30_001)]}), facts)
+    assert "rule: refunds to customer Zoë | 李 <= 30000 cents" in verdict.violations[0].minimized_core
+
+
 def test_refused_plan_leaves_nothing_in_the_solver():
     verifier = Verifier()
-    assert submit([refund(50_001)], verifier=verifier).outcome is Outcome.VIOLATION
+    assert submit([refund(30_001)], verifier=verifier).outcome is Outcome.VIOLATION
     assert (verifier.depth, len(verifier._solver.assertions()), verifier.next_step) == (0, 0, None)
-    assert submit([refund(50_000)], verifier=verifier).outcome is Outcome.SAFE
+    assert submit([refund(30_000)], verifier=verifier).outcome is Outcome.SAFE
 
 
 class GivesUp:
@@ -103,15 +130,15 @@ def when(flag):
 
 
 SNEAKY = {
-    "many small refunds": ([refund(1_000)] * 50 + [refund(1)], [], {"refund_budget"}),
+    "many small refunds": ([refund(1_000, o) for o in "AB"] * 25 + [refund(1, "C")], [], {"refund_budget"}),
     "refunds spread over orders": ([refund(12_501, o) for o in "ABCD"], [], {"refund_budget"}),
     "one unknown used three times": (
-        [lookup("A", "a")] + [refund({"var": "a"})] * 3,
+        [lookup("A", "a")] + [refund({"var": "a"}, o) for o in "ABC"],
         [amount("a", 16_667)],
         {"refund_budget"},
     ),
     "one cent over on one branch only": (
-        [READ_VIP, refund(50_000), refund(1, **when(True))],
+        [READ_VIP, refund(25_000), refund(25_000, "B"), refund(1, "C", **when(True))],
         [VIP],
         {"refund_budget"},
     ),
@@ -131,9 +158,14 @@ SNEAKY = {
         {"taint_egress"},
     ),
     "both rules at once": (
-        [read("customer_pii"), refund(50_001), HOOK],
+        [read("customer_pii"), refund(30_000), refund(20_001, "B"), HOOK],
         [],
         {"refund_budget", "taint_egress"},
+    ),
+    "one customer paid through two orders on one branch": (
+        [READ_VIP, refund(20_000, "A"), refund(10_001, "A2", **when(False))],
+        [VIP],
+        {"customer_refund_limit"},
     ),
 }
 

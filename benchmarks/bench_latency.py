@@ -13,15 +13,21 @@ from collections.abc import Callable, Generator
 import z3
 
 from chronostx.action_ir import ActionPlan
+from chronostx.policy import SessionState
 from chronostx.z3_verifier import Outcome, Verifier
 
 RUNS = 1000
-RICH = {"bench": 10**9}
+CUSTOMERS = {f"bench-{i}": f"customer-{i}" for i in range(5)}
+FACTS = SessionState(
+    balances={"bench": 10**9}, customer_of=CUSTOMERS, refunded_to=dict.fromkeys(CUSTOMERS.values(), 0)
+)
+# PostgreSQL cannot store a NUL character in JSON, so this step always fails inside the database.
+REFUSED = {"tool": "send_webhook", "args": {"url": "https://example.test", "message": "\x00"}}
 Timed = Generator[float, None, None]
 
 
-def refund(amount) -> dict:
-    return {"tool": "issue_refund", "args": {"order_id": "bench", "account_id": "bench", "amount_cents": amount}}
+def refund(amount, order="bench-0") -> dict:
+    return {"tool": "issue_refund", "args": {"order_id": order, "account_id": "bench", "amount_cents": amount}}
 
 
 def symbolic_plan(steps: int, highest_total: int) -> dict:
@@ -30,8 +36,8 @@ def symbolic_plan(steps: int, highest_total: int) -> dict:
     plan = {"variables": [], "steps": []}
     for i in range(pairs):
         plan["variables"].append({"name": f"x{i}", "type": "int", "lo": 0, "hi": highest_total // pairs})
-        lookup = {"tool": "lookup_order_total", "args": {"order_id": "bench"}, "binds": f"x{i}"}
-        plan["steps"] += [lookup, refund({"var": f"x{i}"})]
+        lookup = {"tool": "lookup_order_total", "args": {"order_id": f"bench-{i % 5}"}, "binds": f"x{i}"}
+        plan["steps"] += [lookup, refund({"var": f"x{i}"}, f"bench-{i % 5}")]
     return plan
 
 
@@ -51,7 +57,7 @@ def phase_a(steps: int, highest_total: int, expected: Outcome) -> Timed:
 
 def check(verifier: Verifier, plan: dict, expected: Outcome) -> None:
     """Includes parsing the JSON, because an agent's request always pays for that too."""
-    assert verifier.submit_plan(ActionPlan.from_json(plan), RICH).outcome is expected
+    assert verifier.submit_plan(ActionPlan.from_json(plan), FACTS).outcome is expected
 
 
 def phase_b_solver_only() -> Timed:
@@ -64,7 +70,7 @@ def phase_b_solver_only() -> Timed:
         verifier.accept_step()
 
     while True:
-        assert verifier.submit_plan(plan, RICH).outcome is Outcome.SAFE
+        assert verifier.submit_plan(plan, FACTS).outcome is Outcome.SAFE
         for index, step in enumerate(plan.steps):
             yield timed(lambda: one_step(step, index))
         verifier.end_session()
@@ -79,12 +85,12 @@ def postgres_rows(url: str) -> dict[str, Timed]:
     create_schema(url)
     with psycopg.connect(url) as conn:
         conn.execute("INSERT INTO accounts VALUES ('bench', 1000000000) ON CONFLICT DO NOTHING")
-        conn.execute("INSERT INTO orders VALUES ('bench', 'bench', 100) ON CONFLICT DO NOTHING")
+        conn.execute("INSERT INTO orders VALUES ('bench-0', 'customer-0', 100) ON CONFLICT DO NOTHING")
 
     def through_proxy(bad: bool) -> Timed:
-        """One refund through ChronosTx. The bad one breaks a foreign key and is rolled back."""
+        """One step through ChronosTx: a refund, or a webhook that PostgreSQL refuses and that is rolled back."""
         session = ChronosSession(Sandbox(url))
-        step = refund(100) if not bad else refund(100) | {"args": refund(100)["args"] | {"order_id": "missing"}}
+        step = REFUSED if bad else refund(100)
         wanted = "blocked" if bad else "executed"
         try:
             while True:
@@ -113,7 +119,7 @@ def postgres_rows(url: str) -> dict[str, Timed]:
     return {
         "Refund SQL alone, no proxy (baseline)": without_proxy(),
         "Phase B: full refund step (savepoint + SQL + solver)": through_proxy(bad=False),
-        "Phase B: refund step that fails and is rolled back": through_proxy(bad=True),
+        "Phase B: step that PostgreSQL refuses and is rolled back": through_proxy(bad=True),
     }
 
 

@@ -13,8 +13,8 @@ ACCOUNT = "demo-merchant"
 ROWS = f"""
 INSERT INTO accounts VALUES ('{ACCOUNT}', 200000)
     ON CONFLICT (account_id) DO UPDATE SET balance_cents = EXCLUDED.balance_cents;
-INSERT INTO orders VALUES ('demo-A', 'demo-ann', 20000), ('demo-B', 'demo-ann', 30000)
-    ON CONFLICT (order_id) DO UPDATE SET total_cents = EXCLUDED.total_cents;
+INSERT INTO orders VALUES ('demo-A', 'demo-ann', 25000), ('demo-B', 'demo-ben', 30000), ('demo-A2', 'demo-ann', 10000)
+    ON CONFLICT (order_id) DO UPDATE SET total_cents = EXCLUDED.total_cents, customer_id = EXCLUDED.customer_id;
 INSERT INTO customers VALUES ('demo-ann', 'VIP') ON CONFLICT (customer_id) DO UPDATE SET tier = EXCLUDED.tier;
 INSERT INTO customer_pii VALUES ('demo-ann', 'Ann Example', 'ann@example.test') ON CONFLICT DO NOTHING;
 """

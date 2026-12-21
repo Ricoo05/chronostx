@@ -27,7 +27,7 @@ from psycopg import sql
 from psycopg.types.json import Jsonb
 
 from chronostx.action_ir import PlanError
-from chronostx.policy import REFUND_WINDOW_HOURS
+from chronostx.policy import REFUND_WINDOW_HOURS, SessionState
 
 log = logging.getLogger(__name__)
 
@@ -120,34 +120,49 @@ class Sandbox:
             self._conn.execute(f"SET LOCAL idle_in_transaction_session_timeout = '{IDLE_TIMEOUT}'")
             self._session_id = uuid.uuid4().hex
 
-    def lock_refund_total(self) -> int:
-        """Return the cents refunded in the window by all sessions, this one included, and hold that total still.
-
-        The lock lasts until COMMIT or ROLLBACK. Without it, two sessions could both read "0 so far" and then refund
-        the full cap each. The sum is a separate statement so that it sees what the previous lock holder committed.
-        """
+    def lock_facts(self, accounts: list[str], orders: list[str]) -> SessionState:
+        """Read everything the proof of a plan depends on, and lock it so that it stays true until the session ends."""
         self.begin()
+        if not orders:
+            # A plan without refunds cannot change any total, so it does not have to wait for the refund lock.
+            return SessionState()
+        # Take this lock before reading any total. Without it, two sessions could both read "0 so far" and then refund
+        # the full cap each. Every query below starts after it, so it sees what the previous lock holder committed.
         self._conn.execute("SELECT pg_advisory_xact_lock(%s)", (_REFUND_LOCK_ID,))
-        return self._conn.execute(
+        customer_of = self._lock_rows(
+            "SELECT order_id, customer_id FROM orders WHERE order_id = ANY(%s) ORDER BY order_id FOR SHARE", orders, "order"
+        )
+        balances = self._lock_rows(
+            "SELECT account_id, balance_cents FROM accounts WHERE account_id = ANY(%s) ORDER BY account_id FOR UPDATE",
+            accounts,
+            "account",
+        )
+        totals = self._recent_refunds()
+        return SessionState(
+            refunded_cents=sum(totals.values()),
+            balances=balances,
+            customer_of=customer_of,
+            refunded_to={customer: totals.get(customer, 0) for customer in customer_of.values()},
+        )
+
+    def _lock_rows(self, query: str, keys: list[str], what: str) -> dict[str, Any]:
+        found = dict(self._conn.execute(query, (keys,)).fetchall())
+        for key in keys:
+            if key not in found:
+                raise PlanError(f"unknown {what} {key!r}")
+        return found
+
+    def _recent_refunds(self) -> dict[str, int]:
+        """Cents refunded to each customer within the window, by all sessions including this one."""
+        rows = self._conn.execute(
             """
-            SELECT coalesce(sum(amount_cents), 0)::bigint FROM refunds
+            SELECT customer_id, sum(amount_cents)::bigint FROM refunds JOIN orders USING (order_id)
             WHERE created_at > clock_timestamp() - make_interval(hours => %s)
+            GROUP BY customer_id
             """,
             (REFUND_WINDOW_HOURS,),
-        ).fetchone()[0]
-
-    def lock_balances(self, accounts: list[str]) -> dict[str, int]:
-        """Read the balances a plan depends on and lock them, so the proof cannot go stale before COMMIT."""
-        self.begin()
-        balances = {}
-        for account in accounts:
-            row = self._conn.execute(
-                "SELECT balance_cents FROM accounts WHERE account_id = %s FOR UPDATE", (account,)
-            ).fetchone()
-            if row is None:
-                raise PlanError(f"unknown account {account!r}")
-            balances[account] = row[0]
-        return balances
+        )
+        return dict(rows.fetchall())
 
     def open_savepoint(self) -> None:
         self._conn.execute(f"SAVEPOINT sp_{self.depth + 1}")

@@ -11,19 +11,27 @@ from hypothesis import HealthCheck, given, seed, settings
 from hypothesis import strategies as st
 
 from chronostx.action_ir import ActionPlan
+from chronostx.policy import SessionState
 from chronostx.z3_verifier import Outcome, Verifier
 from tests import brute_force_oracle as oracle
-from tests.plan_strategies import balances, plans, starts
+from tests.plan_strategies import CUSTOMERS, balances, plans, starts
 
-ORACLE_RULE = {"refund_budget": "budget", "taint_egress": "taint"}
+ORACLE_RULE = {"refund_budget": "budget", "customer_refund_limit": "customer", "taint_egress": "taint"}
 relaxed = {"deadline": None, "suppress_health_check": list(HealthCheck)}
 
 
 def judge(plan, money, start):
     """Run Phase A on a fresh session that starts in the given state."""
-    refunded, taint = start
+    refunded, taint, refunded_to = start
     verifier = Verifier(taint)
-    return verifier, verifier.submit_plan(ActionPlan.from_json(plan), money, refunded)
+    facts = SessionState(refunded, balances=money, customer_of=CUSTOMERS, refunded_to=refunded_to)
+    return verifier, verifier.submit_plan(ActionPlan.from_json(plan), facts)
+
+
+def before(money, start):
+    """The same starting point in the form the oracle takes."""
+    refunded, taint, refunded_to = start
+    return money, CUSTOMERS, refunded, bool(taint), refunded_to
 
 
 # Independent seeds, so the four parts can run side by side: 4 x 1000 plans.
@@ -36,18 +44,21 @@ def test_z3_verdict_equals_oracle(part):
     @given(plans(), balances, starts)
     def compare(plan, money, start):
         _, verdict = judge(plan, money, start)
-        refunded, taint = start
-        expected = oracle.find_violation(plan, money, refunded, bool(taint))
+        expected = oracle.find_violation(plan, *before(money, start))
         assert verdict.outcome is (Outcome.SAFE if expected is None else Outcome.VIOLATION)
         if verdict.outcome is Outcome.VIOLATION:
             # The witness must really break the plan, and break exactly the rules Z3 named.
-            broken = oracle.broken_rules(plan, verdict.witness, money, refunded, bool(taint))
+            broken = oracle.broken_rules(plan, verdict.witness, *before(money, start))
             assert broken == {ORACLE_RULE[v.rule] for v in verdict.violations}
+            if len(broken) == 1:
+                seen[broken.pop()] += 1
         seen[verdict.outcome] += 1
 
     compare()
     # Guard against a test that agrees only because every plan looks the same.
     assert min(seen[Outcome.SAFE], seen[Outcome.VIOLATION]) > 100, seen
+    # And each rule must often be the only one that is broken, or a missing rule could hide behind another.
+    assert min(seen[rule] for rule in ORACLE_RULE.values()) > 20, seen
 
 
 @settings(max_examples=1000, **relaxed)
@@ -58,7 +69,7 @@ def test_verdict_agrees_at_every_single_point(plan, money, start, data):
         if variable["type"] == "int":
             variable["lo"] = variable["hi"] = data.draw(st.integers(variable["lo"], variable["hi"]))
     _, verdict = judge(plan, money, start)
-    expected = oracle.find_violation(plan, money, start[0], bool(start[1]))
+    expected = oracle.find_violation(plan, *before(money, start))
     assert (verdict.outcome is Outcome.SAFE) == (expected is None)
 
 
@@ -88,4 +99,6 @@ def test_approved_plan_stays_safe_and_consistent_while_running(plan, money, star
         assert verifier.depth == ran
     skipped = sum(1 for s in plan["steps"] if s.get("guard") and values[s["guard"]["var"]] != s["guard"]["equals"])
     assert ran == len(plan["steps"]) - skipped
-    assert verifier.state.refunded_cents <= oracle.CAP
+    assert verifier.state.refunded_cents <= oracle.CAP or verifier.state.refunded_cents == start[0]
+    paid = {c: total - start[2][c] for c, total in verifier.state.refunded_to.items()}
+    assert sum(paid.values()) == verifier.state.refunded_cents - start[0]

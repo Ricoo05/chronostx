@@ -15,7 +15,7 @@ from pydantic import StrictInt
 
 from chronostx.action_ir import ActionPlan, PlanError, Step
 from chronostx.pg_sandbox import OutboxDispatcher, Sandbox, ToolFailed, create_schema
-from chronostx.policy import accounts_used
+from chronostx.policy import accounts_used, orders_refunded
 from chronostx.z3_verifier import OffPlanCall, Outcome, PlanVerdict, Verifier
 
 log = logging.getLogger(__name__)
@@ -38,16 +38,13 @@ class ChronosSession:
         with self._lock:
             try:
                 plan = ActionPlan.from_json(data)
-                accounts = accounts_used(plan)
-                # A plan without refunds cannot change the total, so it does not have to wait for the refund lock.
-                refunded = self.sandbox.lock_refund_total() if accounts else 0
-                balances = self.sandbox.lock_balances(accounts)
+                facts = self.sandbox.lock_facts(accounts_used(plan), orders_refunded(plan))
             except PlanError as error:
                 self._release_if_unused()
                 return {"status": "rejected", "reason": "malformed_plan", "message": str(error)}
             except psycopg.Error as error:
                 return self._lose_session(error)
-            verdict = self.verifier.submit_plan(plan, balances, refunded)
+            verdict = self.verifier.submit_plan(plan, facts)
             if verdict.outcome is Outcome.SAFE:
                 return {"status": "approved", "steps": len(plan.steps), "next_step": self._next_step()}
             self._release_if_unused()

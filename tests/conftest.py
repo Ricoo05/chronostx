@@ -32,7 +32,10 @@ def database_url():
             "TRUNCATE orders, customers, customer_pii, api_secrets, accounts, refunds, outbox_events RESTART IDENTITY"
         )
         conn.execute("INSERT INTO accounts VALUES ('m1', 100000)")
-        conn.execute("INSERT INTO orders VALUES ('A', 'c1', 30000), ('B', 'c1', 45000)")
+        conn.execute("INSERT INTO orders VALUES ('A', 'c1', 30000), ('B', 'c2', 45000), ('A2', 'c1', 9000)")
+        # Lets a test make PostgreSQL refuse a refund halfway through the step, after the balance has changed.
+        conn.execute("ALTER TABLE refunds DROP CONSTRAINT IF EXISTS test_fault")
+        conn.execute("ALTER TABLE refunds ADD CONSTRAINT test_fault CHECK (amount_cents <> 666)")
         conn.execute("INSERT INTO customers VALUES ('c1', 'VIP'), ('c2', 'STANDARD')")
         conn.execute("INSERT INTO customer_pii VALUES ('c1', 'Test Person', 'person@example.test')")
         conn.execute("INSERT INTO api_secrets VALUES ('demo', 'not-a-real-secret')")

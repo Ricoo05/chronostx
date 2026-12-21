@@ -9,20 +9,24 @@ import z3
 
 from chronostx.mcp_server import ChronosSession
 from chronostx.pg_sandbox import ToolFailed, ToolResult
+from chronostx.policy import SessionState
 
 
 class FakeSandbox:
     def __init__(self, observed=None):
         self.observed = observed or {}  # tool name -> value it observes, or an exception to raise
         self.depth = 0
-        self.refunded = 0  # what PostgreSQL would answer; no test here rolls back a refund that succeeded
+        self.refunds = {}  # order -> cents; no test here rolls back a refund that succeeded
         self.log = []
 
-    def lock_refund_total(self):
-        return self.refunded
-
-    def lock_balances(self, accounts):
-        return {a: 10**9 for a in accounts}
+    def lock_facts(self, accounts, orders):
+        """Every order belongs to a customer of its own."""
+        return SessionState(
+            refunded_cents=sum(self.refunds.values()),
+            balances={a: 10**9 for a in accounts},
+            customer_of={o: f"customer of {o}" for o in orders},
+            refunded_to={f"customer of {o}": self.refunds.get(o, 0) for o in orders},
+        )
 
     def open_savepoint(self):
         self.depth += 1
@@ -37,7 +41,8 @@ class FakeSandbox:
         value = self.observed.get(tool)
         if isinstance(value, Exception):
             raise value
-        self.refunded += args.get("amount_cents", 0)
+        if tool == "issue_refund":
+            self.refunds[args["order_id"]] = self.refunds.get(args["order_id"], 0) + args["amount_cents"]
         return ToolResult({"value": value}, observed=value)
 
     def commit(self):
@@ -50,18 +55,19 @@ class FakeSandbox:
 
 
 REFUND_ARGS = {"order_id": "A", "account_id": "m1"}
+REFUND_B_ARGS = {"order_id": "B", "account_id": "m1"}
 PLAN = {
-    "variables": [{"name": "total", "type": "int", "lo": 0, "hi": 40_000}],
+    "variables": [{"name": "total", "type": "int", "lo": 0, "hi": 30_000}],
     "steps": [
         {"tool": "lookup_order_total", "args": {"order_id": "A"}, "binds": "total"},
         {"tool": "issue_refund", "args": REFUND_ARGS | {"amount_cents": {"var": "total"}}},
-        {"tool": "issue_refund", "args": REFUND_ARGS | {"amount_cents": 500}},
+        {"tool": "issue_refund", "args": REFUND_B_ARGS | {"amount_cents": 500}},
         {"tool": "send_webhook", "args": {"url": "https://example.test", "message": "done"}},
     ],
 }
 LOOKUP = ("lookup_order_total", {"order_id": "A"})
 REFUND_TOTAL = ("issue_refund", REFUND_ARGS | {"amount_cents": 30_000})
-REFUND_500 = ("issue_refund", REFUND_ARGS | {"amount_cents": 500})
+REFUND_500 = ("issue_refund", REFUND_B_ARGS | {"amount_cents": 500})
 WEBHOOK = ("send_webhook", {"url": "https://example.test", "message": "done"})
 
 
@@ -93,10 +99,11 @@ OFF_PLAN = {
     "reordered step": (1, REFUND_500),
     "repeated step": (1, LOOKUP),
     "changed text argument": (0, ("lookup_order_total", {"order_id": "B"})),
-    "changed amount": (2, ("issue_refund", REFUND_ARGS | {"amount_cents": 501})),
-    "same number, other type": (2, ("issue_refund", REFUND_ARGS | {"amount_cents": 500.0})),
+    "changed amount": (2, ("issue_refund", REFUND_B_ARGS | {"amount_cents": 501})),
+    "same number, other type": (2, ("issue_refund", REFUND_B_ARGS | {"amount_cents": 500.0})),
     "amount differs from what was read": (1, ("issue_refund", REFUND_ARGS | {"amount_cents": 29_999})),
-    "changed account": (2, ("issue_refund", REFUND_ARGS | {"account_id": "m2", "amount_cents": 500})),
+    "changed order": (2, ("issue_refund", REFUND_ARGS | {"amount_cents": 500})),
+    "changed account": (2, ("issue_refund", REFUND_B_ARGS | {"account_id": "m2", "amount_cents": 500})),
     "extra argument": (0, ("lookup_order_total", {"order_id": "A", "limit": 1})),
     "missing argument": (0, ("lookup_order_total", {})),
     "changed webhook address": (3, ("send_webhook", {"url": "https://evil.test", "message": "done"})),
@@ -137,7 +144,7 @@ def test_commit_is_refused_while_the_plan_is_unfinished():
 # --- Values outside D(x) ---
 
 
-@pytest.mark.parametrize("value", [40_001, 45_000, -1, None, True, 30_000.0])
+@pytest.mark.parametrize("value", [30_001, 45_000, -1, None, True, 29_000.0])
 def test_observed_value_outside_its_domain_is_rolled_back(value):
     session = start(lookup_order_total=value)
     reply = session.execute_step(*LOOKUP)
@@ -146,7 +153,7 @@ def test_observed_value_outside_its_domain_is_rolled_back(value):
     assert session.sandbox.depth == session.verifier.depth == 0
 
 
-@pytest.mark.parametrize("value", [0, 40_000])
+@pytest.mark.parametrize("value", [0, 30_000])
 def test_observed_value_on_the_bound_is_accepted(value):
     assert start(lookup_order_total=value).execute_step(*LOOKUP)["status"] == "executed"
 
@@ -175,7 +182,7 @@ def test_after_a_rollback_the_old_plan_is_void_and_a_new_one_works(error):
     for call in (REFUND_TOTAL, REFUND_500, LOOKUP):
         assert session.execute_step(*call)["reason"] == "off_plan"
     session.sandbox.observed["issue_refund"] = None
-    new_plan = {"steps": [{"tool": "issue_refund", "args": REFUND_ARGS | {"amount_cents": 500}}]}
+    new_plan = {"steps": [{"tool": "issue_refund", "args": REFUND_B_ARGS | {"amount_cents": 500}}]}
     assert session.submit_plan(new_plan)["status"] == "approved"
     assert session.execute_step(*REFUND_500)["status"] == "executed"
     assert session.sandbox.depth == session.verifier.depth == 2
@@ -190,7 +197,7 @@ def test_a_new_plan_starts_from_what_the_session_already_did():
     session = start({"steps": steps})
     session.execute_step(*REFUND_TOTAL)
     session.execute_step("read_record", {"table": "customer_pii", "key": "c"})
-    refund = {"tool": "issue_refund", "args": REFUND_ARGS | {"amount_cents": 20_001}}
+    refund = {"tool": "issue_refund", "args": REFUND_B_ARGS | {"amount_cents": 20_001}}
     assert session.submit_plan({"steps": [refund]})["violations"][0]["rule"] == "refund_budget"
     webhook = {"tool": "send_webhook", "args": WEBHOOK[1]}
     assert session.submit_plan({"steps": [webhook]})["violations"][0]["rule"] == "taint_egress"

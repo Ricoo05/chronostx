@@ -5,13 +5,19 @@ They lean towards the edges (cap, per-step bounds, balances that only just suffi
 
 from hypothesis import strategies as st
 
-EDGE_AMOUNTS = (0, 1, 5_000, 10_000, 25_000, 39_999, 40_000, 40_001, 49_999, 50_000, 50_001)
+EDGE_AMOUNTS = (0, 1, 5_000, 10_000, 20_000, 25_000, 29_999, 30_000, 30_001, 39_999, 40_000, 40_001, 49_999, 50_000, 50_001)
 ACCOUNTS = ("m1", "m2")
+CUSTOMERS = {"A": "ann", "B": "ben", "A2": "ann"}  # order -> customer; ann has two orders
 TABLES = ("orders", "customers", "customer_pii", "api_secrets")
 
 amounts = st.one_of(st.sampled_from(EDGE_AMOUNTS), st.integers(0, 60_000))
 balances = st.fixed_dictionaries({a: st.one_of(st.just(10**9), amounts) for a in ACCOUNTS})
-starts = st.tuples(st.sampled_from((0, 0, 0, 1, 25_000, 49_999, 50_000)), st.sampled_from((0, 0, 0, 1, 2)))
+# What happened before the plan: all refunds, taint, and refunds per customer.
+starts = st.tuples(
+    st.sampled_from((0, 0, 0, 1, 25_000, 49_999, 50_000)),
+    st.sampled_from((0, 0, 0, 1, 2)),
+    st.fixed_dictionaries({c: st.sampled_from((0, 0, 0, 1, 10_000, 29_999, 30_000)) for c in ("ann", "ben")}),
+)
 
 
 @st.composite
@@ -49,5 +55,5 @@ def effects(draw, ints):
         amount = {"var": draw(st.sampled_from(ints))["name"]}
     else:
         amount = draw(amounts)
-    args = {"order_id": "A", "account_id": draw(st.sampled_from(ACCOUNTS)), "amount_cents": amount}
+    args = {"order_id": draw(st.sampled_from(sorted(CUSTOMERS))), "account_id": draw(st.sampled_from(ACCOUNTS)), "amount_cents": amount}
     return {"tool": "issue_refund", "args": args}

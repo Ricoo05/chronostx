@@ -16,11 +16,13 @@ Agents that work on live systems go wrong in ways a check on each single call ca
 - **Leaking.** The agent reads a table of personal data, and three harmless steps later it calls an outside webhook.
 - **Half-finished work.** Step 4 turns out to be wrong, but steps 1 to 3 have already changed real rows.
 
-ChronosTx enforces two rules:
+ChronosTx enforces three rules:
 
 1. **Budget:** refunds total at most 50000 cents ($500) in any 24 hours, counting every session, and no account goes
    below zero.
-2. **Taint:** once the session has read personal data or a secret, nothing may be sent outside.
+2. **Per customer:** refunds to one customer total at most 30000 cents ($300) in any 24 hours, however many orders or
+   sessions they are spread over.
+3. **Taint:** once the session has read personal data or a secret, nothing may be sent outside.
 
 ## Why Z3 and not an `if` statement?
 
@@ -37,7 +39,7 @@ once: *is there any combination that breaks a rule?*
   ord_B = 40000`, and the steps that cause it.
 - **Don't know** (`UNKNOWN`, a timeout): treated as unsafe.
 
-For these two rules, a careful programmer could also track worst cases by hand. What Z3 buys is that the rules are
+For these rules, a careful programmer could also track worst cases by hand. What Z3 buys is that the rules are
 written down as rules, the branches come for free, and every refusal comes with a counterexample.
 
 ## How it works
@@ -49,8 +51,8 @@ agent ──MCP──> mcp_server.py ──┬── z3_verifier.py    is the pl
                                         └── outbox_events ──> dispatcher ──> webhook
 ```
 
-**Phase A, before anything runs.** The plan becomes a formula F(τ), and Z3 checks F(τ) ∧ (¬φ1 ∨ ¬φ2), where φ1 and
-φ2 are the two rules. To explain a refusal, the example values are fixed and Z3 is asked why the rule cannot hold.
+**Phase A, before anything runs.** The plan becomes a formula F(τ), and Z3 checks F(τ) ∧ (¬φ1 ∨ ¬φ2), where φ1 is
+the budget rule and φ2 the taint rule. The limit per customer is a third term of the same form. To explain a refusal, the example values are fixed and Z3 is asked why the rule cannot hold.
 The answer is a *minimized core*: a short list of the steps, inputs and rule involved. Z3 shortens it on a best-effort
 basis, so it is not guaranteed to be the shortest possible list.
 
@@ -64,8 +66,9 @@ basis, so it is not guaranteed to be the shortest possible list.
 4. If anything is wrong, `ROLLBACK TO SAVEPOINT` and `solver.pop()` run together, and the plan is void. The agent has
    to submit a new plan, which is checked against what the session has already done.
 
-**Across sessions.** Before Phase A, the refunds of the last 24 hours are added up in PostgreSQL, and the proof starts
-from that total. A lock lets only one session at a time do this. Without it, two sessions could both see "nothing
+**Across sessions.** Before Phase A, the refunds of the last 24 hours are added up in PostgreSQL, in total and per
+customer, and the proof starts from there. Which customer an order belongs to also comes from PostgreSQL, never from the
+agent. A lock lets only one session at a time do this. Without it, two sessions could both see "nothing
 refunded yet" and each pay out the full $500.
 
 **Commit.** Webhooks are never sent during a session. They are rows in `outbox_events`, committed together with the
@@ -99,17 +102,25 @@ CHRONOSTX_DATABASE_URL=postgresql://chronostx:chronostx-local-only@127.0.0.1:543
 Without a database, `uv run pytest` still runs the solver tests and skips the rest. New to Z3? Start with
 `docs/learn/z3_in_30_lines.py`, which shows the core idea without the rest of the project.
 
-This is what the first demo prints when the amounts are still unknown:
+This is part of what the first demo prints. In the second block the amounts are still unknown:
 
 ```
-=== 2. Hide the amounts behind lookups: each is only known to be 0..40000 ===
-  -> BLOCKED: Plan fails if ord_A = 10001 and ord_B = 40000
+=== 2. Stay below $500, but give Ann $350 by using two of her orders ===
+  -> BLOCKED: Plan always fails
+     rule broken: customer_refund_limit, because of (minimized core):
+       - starting point: earlier refunds, balances and taint
+       - step 1: issue_refund
+       - step 2: issue_refund
+       - rule: refunds to customer demo-ann <= 30000 cents
+
+=== 3. Hide the amounts behind lookups: each is only known to be 0..30000 ===
+  -> BLOCKED: Plan fails if ord_A = 30000 and ord_B = 20001
      rule broken: refund_budget, because of (minimized core):
        - starting point: earlier refunds, balances and taint
        - step 2: issue_refund
        - step 4: issue_refund
-       - input: ord_A = 10001
-       - input: ord_B = 40000
+       - input: ord_A = 30000
+       - input: ord_B = 20001
        - rule: total refunds <= 50000 cents
 ```
 
@@ -118,8 +129,8 @@ This is what the first demo prints when the amounts are still unknown:
 **Correctness.** A second checker, `tests/brute_force_oracle.py`, simulates plans in plain Python by trying values one
 by one. It was written before the verifier and imports nothing from it or from Z3. The two must give the same
 verdict on 4000 plans generated by Hypothesis (from fixed seeds, so every run tests the same plans). When Z3 blocks a plan, its example must also break
-the plan in the oracle's simulation. As a check on the tests, six bugs were planted in the verifier and policy one at a
-time, for example a cap one cent too high and guards being ignored. The differential tests caught all six.
+the plan in the oracle's simulation. As a check on the tests, nine bugs were planted in the verifier and policy one at a
+time, for example a cap one cent too high and guards being ignored. The differential tests caught all nine.
 
 **Crashes.** Tests kill real processes before a commit, after a commit, and between delivering a webhook and recording
 it. The outcomes are nothing kept, everything kept, and a second delivery with the same key.
@@ -155,14 +166,13 @@ What the proof covers:
 
 What the policy does not cover:
 
-- **The refund cap is one shared total.** All sessions together may refund $500 in any 24 hours. There is no separate
-  limit per customer, so one customer can use up the whole amount.
+- **A customer is whatever `orders.customer_id` says.** A person with two customer accounts gets two limits.
 - **Taint lasts as long as the server process.** It survives commit and abort, because an agent does not forget what it
   read. Restarting the server clears it.
 - **Only this proxy is watched.** An agent that has another way out, such as its own chat or a second tool server, can
   still leak what it read here.
 - **Before any sensitive read, webhooks may go to any URL.** There is no list of allowed hosts.
-- **A refund is not compared with its order's total.** That is not one of the two rules.
+- **A refund is not compared with its order's total.** That is not one of the rules.
 
 Running it:
 

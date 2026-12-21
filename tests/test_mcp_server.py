@@ -60,7 +60,7 @@ def test_plan_execute_commit_over_mcp():
             await call("lookup_order_total", order_id="A"),
             await call("issue_refund", **refund, amount_cents=1),
             await call("issue_refund", **refund, amount_cents=30_000),
-            await call("issue_refund", **refund, amount_cents=500),
+            await call("issue_refund", order_id="B", account_id="m1", amount_cents=500),
             await call("send_webhook", url="https://example.test", message="done"),
             await call("commit_session"),
         ]
