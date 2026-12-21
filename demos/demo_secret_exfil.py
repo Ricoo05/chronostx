@@ -12,6 +12,28 @@ def when(is_vip):
     return {"guard": {"var": "is_vip", "equals": is_vip}}
 
 
+def roll_back_a_queued_webhook(shop, before):
+    """Steps 1 to 4 stop the webhook before it runs. Here it does run, is queued, and is then undone."""
+    title("5. A webhook that is already queued is undone together with its step")
+    shop.new_session()  # a restarted server, which has not read anything sensitive
+    session = shop.session
+    small_refund = refund("demo-A", 1_000)
+    show(session.submit_plan({"steps": [small_refund, WEBHOOK]}), "approved")
+    show(session.execute_step("issue_refund", small_refund["args"]), "executed")
+
+    print("  Z3 now gets almost no resources for its next check, so it will really answer 'unknown':")
+    session.verifier._solver.set("rlimit", 1)
+    shop.after_tool(lambda: must_equal("Inside the savepoint, webhooks queued", shop.queued_in_session(), 1))
+    show(session.execute_step("send_webhook", WEBHOOK["args"]), "blocked")
+    must_equal("After ROLLBACK TO SAVEPOINT, webhooks queued", shop.queued_in_session(), 0)
+
+    print("  The refund before it is kept and can be committed:")
+    show(session.commit_session(), "committed")
+    after = before | {"merchant balance (cents)": before["merchant balance (cents)"] - 1_000}
+    must_equal("Committed, with no outbox row", shop.look(), after)
+    must_equal("Webhooks a real dispatcher finds to send", shop.dispatch(), 0)
+
+
 def main():
     shop = Shop()
     session, before = shop.session, shop.look()
@@ -41,6 +63,8 @@ def main():
     must_equal("PostgreSQL is back where it started", shop.look(), before)
     print("  The database forgot, but the agent did not, so sending is still refused:")
     show(session.submit_plan({"steps": [WEBHOOK]}), "blocked")
+
+    roll_back_a_queued_webhook(shop, before)
     shop.close()
     print("\nDEMO PASSED")
 
