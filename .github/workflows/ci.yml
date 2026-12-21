@@ -32,4 +32,12 @@ jobs:
           python-version: "3.12"
       - run: pip install uv==0.14.0
       - run: uv sync --locked
-      - run: uv run --no-sync pytest -ra --durations=5
+      # The solver-only differential test and the rest share nothing, so they run side by side.
+      - name: Tests
+        run: |
+          uv run --no-sync pytest -ra tests/test_differential.py > differential.log 2>&1 & differential=$!
+          status=0
+          uv run --no-sync pytest -ra --durations=5 --ignore tests/test_differential.py || status=1
+          wait $differential || status=1
+          cat differential.log
+          exit $status
