@@ -8,7 +8,7 @@ import os
 import platform
 import statistics
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 
 import z3
 
@@ -17,7 +17,7 @@ from chronostx.z3_verifier import Outcome, Verifier
 
 RUNS = 1000
 RICH = {"bench": 10**9}
-Timed = Iterator[float]
+Timed = Generator[float, None, None]
 
 
 def refund(amount) -> dict:
@@ -86,23 +86,29 @@ def postgres_rows(url: str) -> dict[str, Timed]:
         session = ChronosSession(Sandbox(url))
         step = refund(100) if not bad else refund(100) | {"args": refund(100)["args"] | {"order_id": "missing"}}
         wanted = "blocked" if bad else "executed"
-        while True:
-            steps = [step] * (1 if bad else 10)
-            assert session.submit_plan({"steps": steps})["status"] == "approved"
-            for _ in steps:
-                replies = []
-                yield timed(lambda: replies.append(session.execute_step(step["tool"], step["args"])))
-                assert replies[0]["status"] == wanted
-            session.abort_session()
+        try:
+            while True:
+                steps = [step] * (1 if bad else 10)
+                assert session.submit_plan({"steps": steps})["status"] == "approved"
+                for _ in steps:
+                    replies = []
+                    yield timed(lambda: replies.append(session.execute_step(step["tool"], step["args"])))
+                    assert replies[0]["status"] == wanted, replies[0]
+                session.abort_session()
+        finally:
+            session.sandbox.close()
 
     def without_proxy() -> Timed:
         """The same SQL in the same kind of transaction, with no savepoint and no solver."""
         sandbox = Sandbox(url)
-        while True:
-            sandbox.begin()
-            for _ in range(10):
-                yield timed(lambda: sandbox.run_tool("issue_refund", refund(100)["args"]))
-            sandbox.rollback()
+        try:
+            while True:
+                sandbox.begin()
+                for _ in range(10):
+                    yield timed(lambda: sandbox.run_tool("issue_refund", refund(100)["args"]))
+                sandbox.rollback()
+        finally:
+            sandbox.close()
 
     return {
         "Refund SQL alone, no proxy (baseline)": without_proxy(),
@@ -115,6 +121,7 @@ def report(name: str, samples: Timed) -> None:
     for _ in range(20):  # warm-up: the first calls load Z3 internals and fill PostgreSQL's caches
         next(samples)
     times = [next(samples) for _ in range(RUNS)]
+    samples.close()  # runs the generator's `finally`, so its transaction cannot keep rows locked for the next row
     cuts = statistics.quantiles(times, n=100, method="inclusive")
     print(f"| {name} | {cuts[49]:.2f} | {cuts[94]:.2f} | {cuts[98]:.2f} |", flush=True)
 
