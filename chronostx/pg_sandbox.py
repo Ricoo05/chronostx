@@ -27,6 +27,7 @@ from psycopg import sql
 from psycopg.types.json import Jsonb
 
 from chronostx.action_ir import PlanError
+from chronostx.policy import REFUND_WINDOW_HOURS
 
 log = logging.getLogger(__name__)
 
@@ -61,8 +62,15 @@ CREATE TABLE IF NOT EXISTS outbox_events (
     retry_count     INT NOT NULL DEFAULT 0,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+-- When each refund was made, so the cap can count the last 24 hours (D5).
+ALTER TABLE refunds ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp();
 ALTER TABLE outbox_events ADD COLUMN IF NOT EXISTS next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT now();
 """
+
+# Any fixed number works, as long as every ChronosTx process uses the same one.
+_REFUND_LOCK_ID = 5_000_024
+LOCK_TIMEOUT = "5s"
+IDLE_TIMEOUT = "5min"
 
 # Key column of each table read_record may touch. A table that is not here cannot be read.
 _KEY_COLUMN = {
@@ -106,9 +114,27 @@ class Sandbox:
             self._conn = psycopg.connect(self._url, autocommit=True)
         if self._conn.info.transaction_status == psycopg.pq.TransactionStatus.IDLE:
             self._conn.execute("BEGIN")
-            # Without a limit, two sessions that want the same account could leave one agent waiting forever.
-            self._conn.execute("SET LOCAL lock_timeout = '5s'")
+            # Only one session at a time may refund. The first limit stops the others from waiting forever, and the
+            # second ends a session whose agent has gone quiet, so it cannot block refunds for everybody else.
+            self._conn.execute(f"SET LOCAL lock_timeout = '{LOCK_TIMEOUT}'")
+            self._conn.execute(f"SET LOCAL idle_in_transaction_session_timeout = '{IDLE_TIMEOUT}'")
             self._session_id = uuid.uuid4().hex
+
+    def lock_refund_total(self) -> int:
+        """Return the cents refunded in the window by all sessions, this one included, and hold that total still.
+
+        The lock lasts until COMMIT or ROLLBACK. Without it, two sessions could both read "0 so far" and then refund
+        the full cap each. The sum is a separate statement so that it sees what the previous lock holder committed.
+        """
+        self.begin()
+        self._conn.execute("SELECT pg_advisory_xact_lock(%s)", (_REFUND_LOCK_ID,))
+        return self._conn.execute(
+            """
+            SELECT coalesce(sum(amount_cents), 0)::bigint FROM refunds
+            WHERE created_at > clock_timestamp() - make_interval(hours => %s)
+            """,
+            (REFUND_WINDOW_HOURS,),
+        ).fetchone()[0]
 
     def lock_balances(self, accounts: list[str]) -> dict[str, int]:
         """Read the balances a plan depends on and lock them, so the proof cannot go stale before COMMIT."""

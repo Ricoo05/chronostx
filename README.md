@@ -18,7 +18,8 @@ Agents that work on live systems go wrong in ways a check on each single call ca
 
 ChronosTx enforces two rules:
 
-1. **Budget:** refunds in one session total at most 50000 cents ($500), and no account goes below zero.
+1. **Budget:** refunds total at most 50000 cents ($500) in any 24 hours, counting every session, and no account goes
+   below zero.
 2. **Taint:** once the session has read personal data or a secret, nothing may be sent outside.
 
 ## Why Z3 and not an `if` statement?
@@ -63,6 +64,10 @@ basis, so it is not guaranteed to be the shortest possible list.
 4. If anything is wrong, `ROLLBACK TO SAVEPOINT` and `solver.pop()` run together, and the plan is void. The agent has
    to submit a new plan, which is checked against what the session has already done.
 
+**Across sessions.** Before Phase A, the refunds of the last 24 hours are added up in PostgreSQL, and the proof starts
+from that total. A lock lets only one session at a time do this. Without it, two sessions could both see "nothing
+refunded yet" and each pay out the full $500.
+
 **Commit.** Webhooks are never sent during a session. They are rows in `outbox_events`, committed together with the
 other changes. A background dispatcher sends them afterwards and retries with exponential backoff. Delivery is
 **at-least-once**: a crash at the wrong moment sends a webhook twice, with the same `Idempotency-Key` header.
@@ -100,7 +105,7 @@ This is what the first demo prints when the amounts are still unknown:
 === 2. Hide the amounts behind lookups: each is only known to be 0..40000 ===
   -> BLOCKED: Plan fails if ord_A = 10001 and ord_B = 40000
      rule broken: refund_budget, because of (minimized core):
-       - session state before the plan
+       - starting point: earlier refunds, balances and taint
        - step 2: issue_refund
        - step 4: issue_refund
        - input: ord_A = 10001
@@ -150,8 +155,8 @@ What the proof covers:
 
 What the policy does not cover:
 
-- **The refund cap is per session.** After `commit_session` the count starts again, so an agent could spread refunds
-  over several sessions. A real deployment needs a cap per customer or per day, stored in the database.
+- **The refund cap is one shared total.** All sessions together may refund $500 in any 24 hours. There is no separate
+  limit per customer, so one customer can use up the whole amount.
 - **Taint lasts as long as the server process.** It survives commit and abort, because an agent does not forget what it
   read. Restarting the server clears it.
 - **Only this proxy is watched.** An agent that has another way out, such as its own chat or a second tool server, can
@@ -162,8 +167,9 @@ What the policy does not cover:
 Running it:
 
 - **At-least-once means duplicates can happen.** Only a receiver that honours `Idempotency-Key` avoids a double effect.
-- **Sessions should be short.** A session keeps a transaction open and its accounts locked until it ends, and there is
-  no idle timeout. `ROLLBACK TO SAVEPOINT` also gets slower as a step writes more rows.
+- **Sessions should be short.** Only one session at a time can hold a plan with refunds; others wait up to 5 seconds and
+  are then told to try again. A session that sits idle for 5 minutes is rolled back. `ROLLBACK TO SAVEPOINT` also gets
+  slower as a step writes more rows.
 - **The dispatcher holds a row lock while it sends**, for up to 5 seconds per socket operation.
 - **One agent per process.** The server handles one session at a time, over stdio.
 - **The Z3 version is not the newest.** 5.5.0.0 was blocked by Windows Smart App Control on the development machine, so

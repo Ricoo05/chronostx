@@ -1,6 +1,7 @@
 """The two rules, and what each tool does to the state those rules talk about.
 
-Rule 1 (budget):   refunds in a session total at most 50000 cents, and no account balance goes below zero.
+Rule 1 (budget):   refunds total at most 50000 cents in any 24 hours, counting every session, and no account balance
+                   goes below zero.
 Rule 2 (taint):    once the session has read a PII or SECRET table, no external egress may happen.
 
 This file says what a step *means*. z3_verifier.py turns that meaning into formulas. Nothing here imports Z3.
@@ -12,6 +13,8 @@ from dataclasses import dataclass, field, replace
 from chronostx.action_ir import TOOLS, ActionPlan, PlanError, Ref, Step, ToolKind
 
 REFUND_CAP_CENTS = 50_000
+# The cap counts refunds from all sessions in this window, so opening a new session does not reset it.
+REFUND_WINDOW_HOURS = 24
 
 # Sensitivity labels are bits, so combining two labels is a bitwise OR and taint can only grow.
 PUBLIC = 0
@@ -34,7 +37,7 @@ _FIXED_TABLE = {"lookup_order_total": "orders", "check_customer_is_vip": "custom
 
 @dataclass(frozen=True)
 class SessionState:
-    """The part of a session's state the rules care about."""
+    """The part of the state the rules care about. `refunded_cents` includes refunds made by other sessions."""
 
     refunded_cents: int = 0
     taint: int = PUBLIC

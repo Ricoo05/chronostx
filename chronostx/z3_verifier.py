@@ -63,7 +63,7 @@ def encode(plan: ActionPlan, start: SessionState, prefix: str) -> Encoding:
     balances = {a: z3.Int(f"{prefix}balance[{a}]@0") for a in accounts_used(plan)}
     known = [refunded == start.refunded_cents, taint == start.taint]
     known += [balances[a] == start.balances[a] for a in balances]
-    trace: Labelled = [("session state before the plan", z3.And(known))]
+    trace: Labelled = [("starting point: earlier refunds, balances and taint", z3.And(known))]
     trace += [
         (f"bounds: {v.lo} <= {v.name} <= {v.hi}", z3.And(v.lo <= inputs[v.name], inputs[v.name] <= v.hi))
         for v in plan.variables
@@ -161,11 +161,14 @@ class Verifier:
 
     # --- Phase A ---
 
-    def submit_plan(self, plan: ActionPlan, balances: dict[str, int]) -> PlanVerdict:
-        """Check a whole plan. Any earlier plan is void from here on, even if this one is refused."""
+    def submit_plan(self, plan: ActionPlan, balances: dict[str, int], refunded_cents: int = 0) -> PlanVerdict:
+        """Check a whole plan. Any earlier plan is void from here on, even if this one is refused.
+
+        `balances` and `refunded_cents` are the current values in PostgreSQL. The caller must have locked them.
+        """
         self._void_plan()
         self._plans_seen += 1
-        start = SessionState(self.state.refunded_cents, self.state.taint, balances)
+        start = SessionState(refunded_cents, self.state.taint, balances)
         encoding = encode(plan, start, prefix=f"plan{self._plans_seen}.")
         breaks_a_rule = z3.Bool(f"plan{self._plans_seen}.breaks_a_rule")
         holds = [clause for clauses in encoding.rules.values() for _, clause in clauses]

@@ -146,6 +146,80 @@ def test_balance_rule_uses_the_real_balance_and_locks_it(session, database_url):
         conn.execute(lock)
 
 
+# --- The cap holds across sessions ---
+
+
+@pytest.fixture
+def second_session(database_url):
+    session = ChronosSession(Sandbox(database_url))
+    yield session
+    session.sandbox.close()
+
+
+def test_refunds_of_earlier_sessions_count(session, second_session):
+    run(session, refund(30_000))
+    session.commit_session()
+    for later in (session, second_session):  # the same agent after a commit, and a different process
+        assert later.submit_plan({"steps": [as_step(refund(20_001))]})["violations"][0]["rule"] == "refund_budget"
+    assert run(second_session, refund(20_000))[0]["status"] == "executed"
+    second_session.commit_session()
+    assert session.submit_plan({"steps": [as_step(refund(1))]})["status"] == "blocked"
+
+
+def test_aborted_refunds_do_not_count(session, second_session):
+    run(session, refund(50_000))
+    session.abort_session()
+    assert run(second_session, refund(50_000))[0]["status"] == "executed"
+
+
+@pytest.mark.parametrize("age, allowed", [("23 hours 59 minutes", False), ("24 hours 1 minute", True)])
+def test_refunds_leave_the_count_after_24_hours(session, database_url, age, allowed):
+    with psycopg.connect(database_url) as conn:
+        conn.execute(
+            "INSERT INTO refunds (session_id, order_id, account_id, amount_cents, created_at) "
+            "VALUES ('old', 'A', 'm1', 50000, now() - %s::interval)",
+            (age,),
+        )
+    assert (session.submit_plan({"steps": [as_step(refund(1))]})["status"] == "approved") == allowed
+
+
+def test_two_sessions_at_once_cannot_both_spend_the_cap(session, second_session, database_url):
+    """The second session has to wait for the first, and then sees what the first one spent."""
+    run(session, refund(50_000))  # not committed yet, so nobody else can see it
+    replies = []
+    plan = {"steps": [as_step(refund(50_000))]}
+    waiting = threading.Thread(target=lambda: replies.append(second_session.submit_plan(plan)))
+    waiting.start()
+    waiting.join(timeout=0.5)
+    assert waiting.is_alive() and replies == []
+    assert session.commit_session()["status"] == "committed"
+    waiting.join(timeout=10)
+    assert replies[0]["status"] == "blocked"
+    with psycopg.connect(database_url) as conn:
+        assert conn.execute("SELECT sum(amount_cents) FROM refunds").fetchone() == (50_000,)
+
+
+def test_waiting_for_the_refund_lock_has_a_limit(session, second_session, monkeypatch):
+    monkeypatch.setattr("chronostx.pg_sandbox.LOCK_TIMEOUT", "100ms")
+    run(session, refund(1))
+    reply = second_session.submit_plan({"steps": [as_step(refund(1))]})
+    assert (reply["status"], reply["reason"]) == ("session_lost", "LockNotAvailable")
+    # A plan without refunds does not need the lock.
+    read = ("read_record", {"table": "orders", "key": "A"})
+    assert run(second_session, read)[0]["status"] == "executed"
+
+
+def test_an_idle_session_is_ended_and_frees_the_lock(session, second_session, database_url, monkeypatch):
+    before = snapshot(database_url)
+    monkeypatch.setattr("chronostx.pg_sandbox.IDLE_TIMEOUT", "200ms")
+    session.submit_plan({"steps": [as_step(refund(1)), as_step(refund(2))]})
+    session.execute_step(*refund(1))
+    time.sleep(0.6)
+    assert run(second_session, refund(50_000))[0]["status"] == "executed"
+    assert session.execute_step(*refund(2))["status"] == "session_lost"
+    assert snapshot(database_url) == before
+
+
 def test_missing_pii_row_still_taints_the_session(session):
     [reply] = run(session, ("read_record", {"table": "customer_pii", "key": "nobody"}))
     assert reply["result"] == {"record": None}

@@ -18,6 +18,8 @@ INSERT INTO orders VALUES ('demo-A', 'demo-ann', 20000), ('demo-B', 'demo-ann', 
 INSERT INTO customers VALUES ('demo-ann', 'VIP') ON CONFLICT (customer_id) DO UPDATE SET tier = EXCLUDED.tier;
 INSERT INTO customer_pii VALUES ('demo-ann', 'Ann Example', 'ann@example.test') ON CONFLICT DO NOTHING;
 """
+# Refunds count towards the cap for 24 hours. The demos remove their own, so they can be run again straight away.
+FORGET_DEMO_REFUNDS = f"DELETE FROM refunds WHERE account_id = '{ACCOUNT}'"
 
 
 class Shop:
@@ -30,7 +32,18 @@ class Shop:
         create_schema(self.url)
         with psycopg.connect(self.url) as conn:
             conn.execute(ROWS)
+            conn.execute(FORGET_DEMO_REFUNDS)
         self.session = ChronosSession(Sandbox(self.url))
+
+    def new_session(self) -> None:
+        """Start over with a new connection and a new solver, as a restarted agent would."""
+        self.session.sandbox.close()
+        self.session = ChronosSession(Sandbox(self.url))
+
+    def close(self) -> None:
+        self.session.sandbox.close()
+        with psycopg.connect(self.url) as conn:
+            conn.execute(FORGET_DEMO_REFUNDS)
 
     def look(self) -> dict[str, int]:
         """Committed state only. A separate connection cannot see what the session has staged."""

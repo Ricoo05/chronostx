@@ -41,7 +41,7 @@ def main():
     must_equal("PostgreSQL is back where it started", shop.look(), before)
     print("  The database forgot, but the agent did not, so sending is still refused:")
     show(session.submit_plan({"steps": [WEBHOOK]}), "blocked")
-    session.sandbox.close()
+    shop.close()
     print("\nDEMO PASSED")
 
 

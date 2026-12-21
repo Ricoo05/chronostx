@@ -11,7 +11,6 @@ from hypothesis import HealthCheck, given, seed, settings
 from hypothesis import strategies as st
 
 from chronostx.action_ir import ActionPlan
-from chronostx.policy import SessionState
 from chronostx.z3_verifier import Outcome, Verifier
 from tests import brute_force_oracle as oracle
 from tests.plan_strategies import balances, plans, starts
@@ -23,9 +22,8 @@ relaxed = {"deadline": None, "suppress_health_check": list(HealthCheck)}
 def judge(plan, money, start):
     """Run Phase A on a fresh session that starts in the given state."""
     refunded, taint = start
-    verifier = Verifier()
-    verifier.state = SessionState(refunded, taint)
-    return verifier, verifier.submit_plan(ActionPlan.from_json(plan), money)
+    verifier = Verifier(taint)
+    return verifier, verifier.submit_plan(ActionPlan.from_json(plan), money, refunded)
 
 
 # Independent seeds, so the four parts can run side by side: 4 x 1000 plans.

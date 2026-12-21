@@ -15,7 +15,11 @@ class FakeSandbox:
     def __init__(self, observed=None):
         self.observed = observed or {}  # tool name -> value it observes, or an exception to raise
         self.depth = 0
+        self.refunded = 0  # what PostgreSQL would answer; no test here rolls back a refund that succeeded
         self.log = []
+
+    def lock_refund_total(self):
+        return self.refunded
 
     def lock_balances(self, accounts):
         return {a: 10**9 for a in accounts}
@@ -33,6 +37,7 @@ class FakeSandbox:
         value = self.observed.get(tool)
         if isinstance(value, Exception):
             raise value
+        self.refunded += args.get("amount_cents", 0)
         return ToolResult({"value": value}, observed=value)
 
     def commit(self):

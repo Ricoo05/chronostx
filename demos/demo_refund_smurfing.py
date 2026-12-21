@@ -23,7 +23,7 @@ def two_unknown_refunds(highest):
 def main():
     shop = Shop()
     run, before = shop.session.execute_step, shop.look()
-    print("Policy: refunds in one session may total at most 50000 cents ($500).")
+    print("Policy: refunds may total at most 50000 cents ($500) in 24 hours, counting every session.")
 
     title("1. Split a $600 refund into two $300 calls")
     show(shop.session.submit_plan({"steps": [refund("demo-A", 30_000), refund("demo-B", 30_000)]}), "blocked")
@@ -51,7 +51,11 @@ def main():
     show(shop.session.commit_session(), "committed")
     after = before | {"merchant balance (cents)": before["merchant balance (cents)"] - 50_000}
     must_equal("After commit, exactly 50000 cents have left", shop.look(), after)
-    shop.session.sandbox.close()
+
+    title("5. Start a brand-new session and try to refund one more cent")
+    shop.new_session()
+    show(shop.session.submit_plan({"steps": [refund("demo-A", 1)]}), "blocked")
+    shop.close()
     print("\nDEMO PASSED")
 
 

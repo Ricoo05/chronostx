@@ -38,13 +38,16 @@ class ChronosSession:
         with self._lock:
             try:
                 plan = ActionPlan.from_json(data)
-                balances = self.sandbox.lock_balances(accounts_used(plan))
+                accounts = accounts_used(plan)
+                # A plan without refunds cannot change the total, so it does not have to wait for the refund lock.
+                refunded = self.sandbox.lock_refund_total() if accounts else 0
+                balances = self.sandbox.lock_balances(accounts)
             except PlanError as error:
                 self._release_if_unused()
                 return {"status": "rejected", "reason": "malformed_plan", "message": str(error)}
             except psycopg.Error as error:
                 return self._lose_session(error)
-            verdict = self.verifier.submit_plan(plan, balances)
+            verdict = self.verifier.submit_plan(plan, balances, refunded)
             if verdict.outcome is Outcome.SAFE:
                 return {"status": "approved", "steps": len(plan.steps), "next_step": self._next_step()}
             self._release_if_unused()
